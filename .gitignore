@@ -1,0 +1,20 @@
+# Node / JS
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Android build artifacts
+android/.gradle/
+android/app/build/
+android/build/
+android/app/src/main/assets/index.android.bundle
+android/app/debug.keystore
+android/local.properties
+*.apk
+*.aab
+output-apk/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

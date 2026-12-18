@@ -1,0 +1,126 @@
+name: Build MyApp Chat Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build React Native Android APK
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Accept Android SDK Licenses
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
+      - name: Install Android SDK 34 & Build Tools
+        run: |
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "platforms;android-34" \
+            "platforms;android-33" \
+            "build-tools;34.0.0" || true
+
+      - name: Setup Permanent Keystore
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f android/app/myapp.keystore ]; then
+            echo "Using existing committed myapp.keystore"
+          else
+            echo "Generating and committing permanent myapp.keystore"
+            keytool -genkey -v \
+              -keystore android/app/myapp.keystore \
+              -alias myappkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 36500 \
+              -storepass myapp2026 \
+              -keypass myapp2026 \
+              -dname "CN=MyApp Chat,O=MyApp,C=PK"
+            git add android/app/myapp.keystore
+            git commit -m "ci: persist permanent signing keystore [skip ci]" || true
+            git push || true
+          fi
+          cp android/app/myapp.keystore android/app/debug.keystore
+
+      - name: Install React Native Dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Bundle React Native JS & Assets
+        run: |
+          mkdir -p android/app/src/main/assets
+          npx react-native bundle \
+            --platform android \
+            --dev false \
+            --entry-file index.js \
+            --bundle-output android/app/src/main/assets/index.android.bundle \
+            --assets-dest android/app/src/main/res
+
+      - name: Make Gradlew Executable
+        run: chmod +x android/gradlew
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android Release APK
+        run: |
+          cd android
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Locate and Prepare Output APK
+        run: |
+          mkdir -p output-apk
+          APK_PATH=$(find android/app/build/outputs -name "*release*.apk" -type f | head -1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find android/app/build/outputs -name "*.apk" -type f | head -1)
+          fi
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No APK found"
+            exit 1
+          fi
+          echo "Found APK at: $APK_PATH"
+          cp "$APK_PATH" "output-apk/MyApp-Chat-v1.0.${{ github.run_number }}.apk"
+          ls -lh output-apk/
+
+      - name: Upload APK as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyApp-Chat-APK-v1.0.${{ github.run_number }}
+          path: output-apk/*.apk
+          retention-days: 90
+
+      - name: Create GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}-apk
+          name: "MyApp Chat v1.0.${{ github.run_number }}"
+          body: |
+            ### MyApp Social Messaging — Android APK (Build #${{ github.run_number }})
+            - React Native + Hermes + Supabase Realtime
+            - Phone Number Registration, User Search by Phone, Real-Time 1-on-1 Chat, Read Receipts, Typing Indicators & Media Sharing
+          files: output-apk/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
