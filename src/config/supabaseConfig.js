@@ -1,8 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // Paste your Supabase project credentials here before building, OR configure them inside the app!
-export const DEFAULT_SUPABASE_URL = 'https://YOUR_PROJECT_ID.supabase.co';
-export const DEFAULT_SUPABASE_ANON_KEY = 'YOUR_SUPABASE_ANON_KEY';
+export const DEFAULT_SUPABASE_URL = 'https://yfycasanvofuwdtymqxd.supabase.co';
+export const DEFAULT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlmeWNhc2Fudm9mdXdkdHltcXhkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc2MDUzMzgsImV4cCI6MjExMzE4MTMzOH0.jlgturV1QjynS4QhAJ0yHU1SjS2A1rEVy92CyPPOv9k';
 
 const STORAGE_KEY_URL = '@myapp_supabase_url';
 const STORAGE_KEY_KEY = '@myapp_supabase_anon_key';
