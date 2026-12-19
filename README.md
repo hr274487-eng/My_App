@@ -23,3 +23,14 @@ A modern React Native Android messaging app powered by **Supabase** (Auth, Postg
    - Either paste your **Project URL** & **Anon Key** into `src/config/supabaseConfig.js` before building, **OR** tap **"Configure Supabase Connection"** inside the app on the login screen!
 5. **Build Android APK via GitHub Actions:**
    - Push to `main` (or `master`) on GitHub -> open the **Actions** tab or **Releases** tab to download your signed `.apk`.
+
+## Background / Closed-App Push Notifications (FCM + E2EE)
+Foreground heads-up notifications work out of the box. To also receive instant encrypted push notifications when the app is closed:
+1. Create a free project in [Firebase Console](https://console.firebase.google.com), add an Android app with package name `com.myapp.chat`, and place `google-services.json` at `android/app/google-services.json`.
+2. In Firebase Console -> **Project Settings -> Service Accounts**, click **Generate new private key** (JSON).
+3. Deploy the included Edge Function (`supabase/functions/send-push/index.ts`):
+   ```bash
+   supabase secrets set FCM_SERVICE_ACCOUNT='<paste-service-account-json>'
+   supabase functions deploy send-push --no-verify-jwt
+   ```
+4. In Supabase Dashboard -> **Database -> Webhooks**, create a webhook on `public.messages` (`INSERT`) pointing to your `send-push` Edge Function URL.

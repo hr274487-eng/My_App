@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -10,7 +10,10 @@ import {
   StyleSheet,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { NavigationContainer } from '@react-navigation/native';
+import {
+  NavigationContainer,
+  createNavigationContainerRef,
+} from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -22,6 +25,20 @@ import {
   setOnlineStatus,
   loadLocalE2EEKey,
 } from './src/services/authService';
+import { getSupabase } from './src/services/supabase';
+import { decryptMessageRecord } from './src/services/chatService';
+import {
+  setActiveNotificationUserId,
+  registerFcmPushToken,
+  triggerIncomingMessageAlert,
+  playMessagePing,
+  pulseMessageVibration,
+  getInitialNotificationConversationId,
+  subscribeToNotificationOpened,
+  cancelConversationNotification,
+} from './src/services/notificationService';
+
+export const navigationRef = createNavigationContainerRef();
 
 import PhoneAuthScreen from './src/screens/PhoneAuthScreen';
 import ChatsListScreen from './src/screens/ChatsListScreen';
@@ -38,6 +55,7 @@ const SOUND_STORAGE_KEY = '@myapp_sound';
 function HomeTabs({
   profile,
   myPrivateKey,
+  fcmStatus,
   onProfileUpdated,
   isDarkMode,
   onToggleTheme,
@@ -112,6 +130,7 @@ function HomeTabs({
           <ProfileSettingsScreen
             {...props}
             profile={profile}
+            fcmStatus={fcmStatus}
             onProfileUpdated={onProfileUpdated}
             isDarkMode={isDarkMode}
             onToggleTheme={onToggleTheme}
@@ -130,10 +149,40 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [profile, setProfile] = useState(null);
   const [privateKey, setPrivateKey] = useState(null);
+  const [fcmStatus, setFcmStatus] = useState({ enabled: false, reason: 'Checking...' });
   const [isDarkMode, setIsDarkMode] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(true);
 
+  const activeConversationIdRef = useRef(null);
+  const appStateRef = useRef(AppState.currentState || 'active');
+  const seenNotifIdsRef = useRef(new Set());
+
   const theme = isDarkMode ? darkTheme : lightTheme;
+
+  const openConversationById = useCallback(
+    async conversationId => {
+      if (!conversationId || !profile?.id || !navigationRef.isReady()) return;
+      try {
+        const supabase = await getSupabase();
+        const { data: partRow } = await supabase
+          .from('conversation_participants')
+          .select('profiles(id, phone_number, display_name, about, avatar_url, public_key, is_online, last_seen)')
+          .eq('conversation_id', conversationId)
+          .neq('user_id', profile.id)
+          .limit(1)
+          .maybeSingle();
+
+        cancelConversationNotification(conversationId);
+        navigationRef.navigate('ChatRoom', {
+          conversationId,
+          peer: partRow?.profiles || {},
+        });
+      } catch {
+        // Non-fatal
+      }
+    },
+    [profile?.id]
+  );
 
   const bootstrap = useCallback(async () => {
     try {
@@ -155,6 +204,7 @@ export default function App() {
           loadLocalE2EEKey(session.user.id),
         ]);
         if (userProfile) {
+          await setActiveNotificationUserId(userProfile.id);
           setProfile(userProfile);
           setPrivateKey(localPriv || null);
           setOnlineStatus(true);
@@ -182,10 +232,115 @@ export default function App() {
   useEffect(() => {
     if (!profile?.id) return undefined;
     const sub = AppState.addEventListener('change', nextState => {
+      appStateRef.current = nextState;
       setOnlineStatus(nextState === 'active');
     });
     return () => sub.remove();
   }, [profile?.id]);
+
+  // Register FCM token + notification tap handlers when logged in
+  useEffect(() => {
+    if (!profile?.id) return undefined;
+    let unsubTokenRefresh = null;
+
+    setActiveNotificationUserId(profile.id).catch(() => {});
+    registerFcmPushToken(profile.id).then(res => {
+      setFcmStatus({ enabled: !!res.enabled, reason: res.reason || '' });
+      if (typeof res.unsubscribe === 'function') {
+        unsubTokenRefresh = res.unsubscribe;
+      }
+    });
+
+    getInitialNotificationConversationId().then(convId => {
+      if (convId) {
+        setTimeout(() => openConversationById(convId), 400);
+      }
+    });
+
+    const unsubOpened = subscribeToNotificationOpened(convId => {
+      openConversationById(convId);
+    });
+
+    return () => {
+      if (unsubTokenRefresh) unsubTokenRefresh();
+      if (unsubOpened) unsubOpened();
+    };
+  }, [profile?.id, openConversationById]);
+
+  // Global Supabase Realtime message listener for foreground/in-memory popup notifications
+  useEffect(() => {
+    if (!profile?.id) return undefined;
+    let channel = null;
+    let active = true;
+
+    getSupabase()
+      .then(supabase => {
+        if (!active) return;
+        channel = supabase
+          .channel(`global-notif:${profile.id}`)
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'messages' },
+            async payload => {
+              const incoming = payload.new;
+              if (!incoming || incoming.sender_id === profile.id) return;
+              if (seenNotifIdsRef.current.has(incoming.id)) return;
+              seenNotifIdsRef.current.add(incoming.id);
+              if (seenNotifIdsRef.current.size > 200) {
+                const first = seenNotifIdsRef.current.values().next().value;
+                seenNotifIdsRef.current.delete(first);
+              }
+
+              const isViewingThisChat =
+                appStateRef.current === 'active' &&
+                activeConversationIdRef.current === incoming.conversation_id;
+
+              if (isViewingThisChat) return;
+
+              try {
+                const sender = await fetchProfileById(incoming.sender_id);
+                const senderName =
+                  sender?.display_name || sender?.phone_number || 'New Message';
+                const decrypted = decryptMessageRecord(incoming, {
+                  myPrivateKey: privateKey,
+                  peerPublicKey: incoming.sender_public_key || sender?.public_key,
+                  myUserId: profile.id,
+                });
+
+                const previewText =
+                  incoming.message_type === 'image'
+                    ? decrypted._displayText
+                      ? `📷 ${decrypted._displayText}`
+                      : '📷 Photo'
+                    : decrypted._displayText || '🔒 New encrypted message';
+
+                triggerIncomingMessageAlert(
+                  senderName,
+                  previewText,
+                  incoming.conversation_id
+                );
+                if (soundEnabled) {
+                  playMessagePing();
+                  pulseMessageVibration();
+                }
+              } catch {
+                // Non-fatal
+              }
+            }
+          )
+          .subscribe();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (channel) {
+        getSupabase()
+          .then(sb => sb.removeChannel(channel))
+          .catch(() => {});
+      }
+    };
+  }, [profile?.id, privateKey, soundEnabled]);
 
   const handleToggleTheme = async () => {
     const next = !isDarkMode;
@@ -219,25 +374,35 @@ export default function App() {
           theme={theme}
           onAuthSuccess={res => {
             if (res?.profile) {
+              setActiveNotificationUserId(res.profile.id).catch(() => {});
               setPrivateKey(res.privateKey || null);
               setProfile(res.profile);
             }
           }}
         />
       ) : (
-        <NavigationContainer>
+        <NavigationContainer
+          ref={navigationRef}
+          onStateChange={() => {
+            const route = navigationRef.getCurrentRoute();
+            activeConversationIdRef.current =
+              route?.name === 'ChatRoom' ? route?.params?.conversationId || null : null;
+          }}
+        >
           <Stack.Navigator screenOptions={{ headerShown: false }}>
             <Stack.Screen name="HomeTabs">
               {() => (
                 <HomeTabs
                   profile={profile}
                   myPrivateKey={privateKey}
+                  fcmStatus={fcmStatus}
                   onProfileUpdated={updated => setProfile(updated)}
                   isDarkMode={isDarkMode}
                   onToggleTheme={handleToggleTheme}
                   soundEnabled={soundEnabled}
                   onToggleSound={handleToggleSound}
                   onSignedOut={() => {
+                    setActiveNotificationUserId(null).catch(() => {});
                     setProfile(null);
                     setPrivateKey(null);
                   }}

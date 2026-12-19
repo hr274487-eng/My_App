@@ -15,9 +15,16 @@ import Avatar from '../components/Avatar';
 import SupabaseSetupModal from '../components/SupabaseSetupModal';
 import { updateMyProfile, signOutUser } from '../services/authService';
 import { uploadChatMedia } from '../services/chatService';
+import {
+  triggerIncomingMessageAlert,
+  playMessagePing,
+  pulseMessageVibration,
+  openNotificationSettings,
+} from '../services/notificationService';
 
 export default function ProfileSettingsScreen({
   profile,
+  fcmStatus,
   onProfileUpdated,
   isDarkMode,
   onToggleTheme,
@@ -211,6 +218,42 @@ export default function ProfileSettingsScreen({
             ? `Active (X25519 + AES-256-GCM). Messages & photos are encrypted on your device before reaching Supabase.\nPublic Key: ${profile.public_key.slice(0, 18)}...`
             : 'Key pending initialization — sign out and sign back in to generate your E2EE keypair.'}
         </Text>
+      </View>
+
+      {/* Push Notifications & Background Optimization Card */}
+      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+          🔔 Notifications & Background Push
+        </Text>
+        <Text style={[styles.switchSub, { color: theme.textSecondary, lineHeight: 18 }]}>
+          {fcmStatus?.enabled
+            ? 'FCM Background Push: Connected (delivers encrypted alerts even when app is closed).'
+            : `FCM Background Push: Inactive (${fcmStatus?.reason || 'add android/app/google-services.json + deploy send-push'}). Foreground Realtime popups are active.`}
+        </Text>
+
+        <TouchableOpacity
+          style={[styles.secondaryBtn, { borderColor: theme.border, backgroundColor: theme.inputBg }]}
+          onPress={() => {
+            triggerIncomingMessageAlert('MyApp Chat', 'Test notification popup works!', '');
+            if (soundEnabled) {
+              playMessagePing();
+              pulseMessageVibration();
+            }
+          }}
+        >
+          <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
+            🔔 Test Heads-Up Notification Popup
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.secondaryBtn, { borderColor: theme.border, backgroundColor: theme.inputBg }]}
+          onPress={openNotificationSettings}
+        >
+          <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
+            ⚙️ Open Android Notification Settings
+          </Text>
+        </TouchableOpacity>
       </View>
 
       <TouchableOpacity

@@ -29,7 +29,7 @@ import { getSupabase } from '../services/supabase';
 import { fetchProfileById } from '../services/authService';
 import { computeSafetyNumber } from '../services/cryptoService';
 import { formatLastSeen } from '../utils/phone';
-import { playMessagePing } from '../services/notificationService';
+import { playMessagePing, cancelConversationNotification } from '../services/notificationService';
 
 export default function ChatRoomScreen({
   route,
@@ -86,8 +86,9 @@ export default function ChatRoomScreen({
   }, [conversationId, peer?.id, peer?.public_key, decryptItem]);
 
   useEffect(() => {
+    cancelConversationNotification(conversationId);
     loadInitialMessages();
-  }, [loadInitialMessages]);
+  }, [conversationId, loadInitialMessages]);
 
   // Realtime messages, read receipts, peer online status, and typing broadcast
   useEffect(() => {

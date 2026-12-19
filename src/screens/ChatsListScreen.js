@@ -17,7 +17,6 @@ import {
 } from '../services/chatService';
 import { getSupabase } from '../services/supabase';
 import { formatChatListTime } from '../utils/phone';
-import { playMessagePing, pulseMessageVibration } from '../services/notificationService';
 
 export default function ChatsListScreen({
   navigation,
@@ -78,12 +77,7 @@ export default function ChatsListScreen({
           .on(
             'postgres_changes',
             { event: 'INSERT', schema: 'public', table: 'messages' },
-            payload => {
-              const newMsg = payload.new;
-              if (newMsg && newMsg.sender_id !== currentUser.id && soundEnabled) {
-                playMessagePing();
-                pulseMessageVibration();
-              }
+            () => {
               loadConversations(false);
             }
           )
@@ -113,7 +107,7 @@ export default function ChatsListScreen({
           .catch(() => {});
       }
     };
-  }, [currentUser?.id, soundEnabled, loadConversations]);
+  }, [currentUser?.id, loadConversations]);
 
   const filtered = conversations.filter(c => {
     if (!searchQuery.trim()) return true;
