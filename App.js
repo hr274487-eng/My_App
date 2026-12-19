@@ -20,6 +20,7 @@ import {
   getCurrentSession,
   fetchProfileById,
   setOnlineStatus,
+  loadLocalE2EEKey,
 } from './src/services/authService';
 
 import PhoneAuthScreen from './src/screens/PhoneAuthScreen';
@@ -36,6 +37,7 @@ const SOUND_STORAGE_KEY = '@myapp_sound';
 
 function HomeTabs({
   profile,
+  myPrivateKey,
   onProfileUpdated,
   isDarkMode,
   onToggleTheme,
@@ -74,6 +76,7 @@ function HomeTabs({
           <ChatsListScreen
             {...props}
             currentUser={profile}
+            myPrivateKey={myPrivateKey}
             soundEnabled={soundEnabled}
             theme={theme}
           />
@@ -126,6 +129,7 @@ function HomeTabs({
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [profile, setProfile] = useState(null);
+  const [privateKey, setPrivateKey] = useState(null);
   const [isDarkMode, setIsDarkMode] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(true);
 
@@ -146,9 +150,13 @@ export default function App() {
 
       const session = await getCurrentSession();
       if (session?.user) {
-        const userProfile = await fetchProfileById(session.user.id);
+        const [userProfile, localPriv] = await Promise.all([
+          fetchProfileById(session.user.id),
+          loadLocalE2EEKey(session.user.id),
+        ]);
         if (userProfile) {
           setProfile(userProfile);
+          setPrivateKey(localPriv || null);
           setOnlineStatus(true);
         }
       }
@@ -211,6 +219,7 @@ export default function App() {
           theme={theme}
           onAuthSuccess={res => {
             if (res?.profile) {
+              setPrivateKey(res.privateKey || null);
               setProfile(res.profile);
             }
           }}
@@ -222,12 +231,16 @@ export default function App() {
               {() => (
                 <HomeTabs
                   profile={profile}
+                  myPrivateKey={privateKey}
                   onProfileUpdated={updated => setProfile(updated)}
                   isDarkMode={isDarkMode}
                   onToggleTheme={handleToggleTheme}
                   soundEnabled={soundEnabled}
                   onToggleSound={handleToggleSound}
-                  onSignedOut={() => setProfile(null)}
+                  onSignedOut={() => {
+                    setProfile(null);
+                    setPrivateKey(null);
+                  }}
                   theme={theme}
                 />
               )}
@@ -237,6 +250,7 @@ export default function App() {
                 <ChatRoomScreen
                   {...props}
                   currentUser={profile}
+                  myPrivateKey={privateKey}
                   soundEnabled={soundEnabled}
                   theme={theme}
                 />

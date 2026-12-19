@@ -1,4 +1,13 @@
 import { getSupabase } from './supabase';
+import {
+  encryptChatPayload,
+  decryptChatPayload,
+  encryptMediaBytes,
+  decryptMediaBytes,
+  bytesToBase64,
+} from './cryptoService';
+
+const decryptedMediaCache = new Map();
 
 /**
  * Search registered users in Supabase by phone number (exact/partial) or display name.
@@ -10,7 +19,7 @@ export async function findUsersByPhoneOrName(query, currentUserId) {
 
   let q = supabase
     .from('profiles')
-    .select('id, phone_number, display_name, about, avatar_url, is_online, last_seen')
+    .select('id, phone_number, display_name, about, avatar_url, public_key, is_online, last_seen')
     .neq('id', currentUserId)
     .order('display_name', { ascending: true })
     .limit(30);
@@ -36,7 +45,7 @@ export async function findExactUserByPhone(normalizedPhone, currentUserId) {
 
   const { data, error } = await supabase
     .from('profiles')
-    .select('id, phone_number, display_name, about, avatar_url, is_online, last_seen')
+    .select('id, phone_number, display_name, about, avatar_url, public_key, is_online, last_seen')
     .neq('id', currentUserId)
     .or(`phone_number.eq.${normalizedPhone},phone_number.ilike.%${digits.slice(-9)}`)
     .limit(1)
@@ -82,7 +91,7 @@ export async function fetchMyConversations(currentUserId) {
       .order('last_message_at', { ascending: false }),
     supabase
       .from('conversation_participants')
-      .select('conversation_id, user_id, profiles(id, phone_number, display_name, about, avatar_url, is_online, last_seen)')
+      .select('conversation_id, user_id, profiles(id, phone_number, display_name, about, avatar_url, public_key, is_online, last_seen)')
       .in('conversation_id', convIds)
       .neq('user_id', currentUserId),
     supabase
@@ -131,23 +140,153 @@ export async function fetchMessages(conversationId, limit = 80) {
   return data || [];
 }
 
+export function decryptMessageRecord(msg, { myPrivateKey, peerPublicKey, myUserId }) {
+  if (!msg) return msg;
+  if (msg.is_deleted) {
+    return { ...msg, _displayText: 'This message was deleted', _mediaMeta: null };
+  }
+
+  if (!msg.is_encrypted) {
+    return {
+      ...msg,
+      _displayText: msg.content || '',
+      _mediaMeta: msg.media_url
+        ? { mediaUrl: msg.media_url, encrypted: false, mimeType: 'image/jpeg' }
+        : null,
+    };
+  }
+
+  const remotePubKey =
+    msg.sender_id === myUserId ? peerPublicKey : msg.sender_public_key || peerPublicKey;
+
+  if (!myPrivateKey || !remotePubKey || !msg.nonce) {
+    return {
+      ...msg,
+      _displayText: '🔒 Encrypted message (keys unavailable)',
+      _mediaMeta: null,
+      _decryptionFailed: true,
+    };
+  }
+
+  try {
+    const payload = decryptChatPayload({
+      contentB64: msg.content,
+      nonceB64: msg.nonce,
+      myPrivateKeyB64: myPrivateKey,
+      peerPublicKeyB64: remotePubKey,
+      conversationId: msg.conversation_id,
+    });
+
+    return {
+      ...msg,
+      _displayText: payload.text || '',
+      _mediaMeta: payload.mediaUrl
+        ? {
+            mediaUrl: payload.mediaUrl,
+            mediaKey: payload.mediaKey,
+            mediaNonce: payload.mediaNonce,
+            sha256: payload.sha256,
+            mimeType: payload.mimeType || 'image/jpeg',
+            encrypted: true,
+          }
+        : null,
+    };
+  } catch {
+    return {
+      ...msg,
+      _displayText: '🔒 Unable to decrypt message',
+      _mediaMeta: null,
+      _decryptionFailed: true,
+    };
+  }
+}
+
+export function decryptConversationPreview(conv, { myPrivateKey, myUserId }) {
+  if (!conv?.last_message_text) return null;
+  if (!conv.last_message_is_encrypted) return conv.last_message_text;
+
+  const remotePubKey =
+    conv.last_message_sender_id === myUserId
+      ? conv.peer?.public_key
+      : conv.last_message_sender_pubkey || conv.peer?.public_key;
+
+  if (!myPrivateKey || !remotePubKey || !conv.last_message_nonce) {
+    return '🔒 Encrypted message';
+  }
+
+  try {
+    const payload = decryptChatPayload({
+      contentB64: conv.last_message_text,
+      nonceB64: conv.last_message_nonce,
+      myPrivateKeyB64: myPrivateKey,
+      peerPublicKeyB64: remotePubKey,
+      conversationId: conv.id,
+    });
+    if (payload.t === 'image') {
+      return payload.text ? `📷 ${payload.text}` : '📷 Photo';
+    }
+    return payload.text || '🔒 Encrypted message';
+  } catch {
+    return '🔒 Encrypted message';
+  }
+}
+
 export async function sendMessage({
   conversationId,
   senderId,
   content,
   messageType = 'text',
   mediaUrl = null,
+  mediaMeta = null,
   replyToId = null,
+  myPrivateKey = null,
+  myPublicKey = null,
+  peerPublicKey = null,
 }) {
   const supabase = await getSupabase();
+
+  if (!myPrivateKey || !myPublicKey) {
+    throw new Error('Your End-to-End Encryption key is not loaded. Please sign out and sign in again.');
+  }
+  if (!peerPublicKey) {
+    throw new Error('Recipient has not enabled End-to-End Encryption yet. Ask them to sign in once.');
+  }
+
+  const payloadObj = {
+    t: messageType,
+    text: content || '',
+    ...(mediaMeta
+      ? {
+          mediaUrl: mediaMeta.mediaUrl,
+          mediaKey: mediaMeta.mediaKey,
+          mediaNonce: mediaMeta.mediaNonce,
+          sha256: mediaMeta.sha256,
+          mimeType: mediaMeta.mimeType || 'image/jpeg',
+        }
+      : mediaUrl
+      ? { mediaUrl }
+      : {}),
+  };
+
+  const { contentB64, nonceB64 } = encryptChatPayload({
+    payloadObj,
+    myPrivateKeyB64: myPrivateKey,
+    peerPublicKeyB64: peerPublicKey,
+    conversationId,
+  });
+
   const { data, error } = await supabase
     .from('messages')
     .insert({
       conversation_id: conversationId,
       sender_id: senderId,
-      content: content || '',
+      content: contentB64,
+      nonce: nonceB64,
+      is_encrypted: true,
+      encryption_version: 1,
+      sender_public_key: myPublicKey,
       message_type: messageType,
-      media_url: mediaUrl,
+      media_url: null,
       reply_to_id: replyToId,
       status: 'sent',
     })
@@ -155,7 +294,11 @@ export async function sendMessage({
     .single();
 
   if (error) throw error;
-  return data;
+  return decryptMessageRecord(data, {
+    myPrivateKey,
+    peerPublicKey,
+    myUserId: senderId,
+  });
 }
 
 export async function deleteMessageForEveryone(messageId) {
@@ -212,4 +355,74 @@ export async function uploadChatMedia({ uri, mimeType, fileName, userId }) {
 
   const { data } = supabase.storage.from('chat-media').getPublicUrl(path);
   return data.publicUrl;
+}
+
+export async function uploadEncryptedChatMedia({ uri, mimeType, userId, conversationId }) {
+  const supabase = await getSupabase();
+  const response = await fetch(uri);
+  const arrayBuffer = await response.arrayBuffer();
+  const plainBytes = new Uint8Array(arrayBuffer);
+
+  const { encryptedBytes, mediaKeyB64, mediaNonceB64, sha256B64 } =
+    encryptMediaBytes(plainBytes);
+
+  const path = `encrypted/${conversationId || userId}/${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2, 10)}.enc`;
+
+  const uploadBody = encryptedBytes.buffer.slice(
+    encryptedBytes.byteOffset,
+    encryptedBytes.byteOffset + encryptedBytes.byteLength
+  );
+
+  const { error: uploadError } = await supabase.storage
+    .from('chat-media')
+    .upload(path, uploadBody, {
+      contentType: 'application/octet-stream',
+      upsert: false,
+    });
+
+  if (uploadError) throw uploadError;
+
+  const { data } = supabase.storage.from('chat-media').getPublicUrl(path);
+  return {
+    mediaUrl: data.publicUrl,
+    mediaKey: mediaKeyB64,
+    mediaNonce: mediaNonceB64,
+    sha256: sha256B64,
+    mimeType: mimeType || 'image/jpeg',
+  };
+}
+
+export async function downloadAndDecryptMedia(mediaMeta) {
+  if (!mediaMeta?.mediaUrl) return null;
+  if (!mediaMeta.encrypted) return mediaMeta.mediaUrl;
+
+  if (decryptedMediaCache.has(mediaMeta.mediaUrl)) {
+    return decryptedMediaCache.get(mediaMeta.mediaUrl);
+  }
+
+  const response = await fetch(mediaMeta.mediaUrl);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch encrypted media: HTTP ${response.status}`);
+  }
+  const arrayBuffer = await response.arrayBuffer();
+  const encryptedBytes = new Uint8Array(arrayBuffer);
+
+  const plainBytes = decryptMediaBytes({
+    encryptedBytes,
+    mediaKeyB64: mediaMeta.mediaKey,
+    mediaNonceB64: mediaMeta.mediaNonce,
+    expectedSha256B64: mediaMeta.sha256,
+  });
+
+  const mime = mediaMeta.mimeType || 'image/jpeg';
+  const dataUri = `data:${mime};base64,${bytesToBase64(plainBytes)}`;
+
+  if (decryptedMediaCache.size >= 50) {
+    const firstKey = decryptedMediaCache.keys().next().value;
+    decryptedMediaCache.delete(firstKey);
+  }
+  decryptedMediaCache.set(mediaMeta.mediaUrl, dataUri);
+  return dataUri;
 }

@@ -10,7 +10,11 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import Avatar from '../components/Avatar';
-import { fetchMyConversations, markMessagesDelivered } from '../services/chatService';
+import {
+  fetchMyConversations,
+  markMessagesDelivered,
+  decryptConversationPreview,
+} from '../services/chatService';
 import { getSupabase } from '../services/supabase';
 import { formatChatListTime } from '../utils/phone';
 import { playMessagePing, pulseMessageVibration } from '../services/notificationService';
@@ -18,6 +22,7 @@ import { playMessagePing, pulseMessageVibration } from '../services/notification
 export default function ChatsListScreen({
   navigation,
   currentUser,
+  myPrivateKey,
   soundEnabled,
   theme,
 }) {
@@ -33,7 +38,14 @@ export default function ChatsListScreen({
       try {
         await markMessagesDelivered();
         const list = await fetchMyConversations(currentUser.id);
-        setConversations(list);
+        const decryptedList = list.map(conv => ({
+          ...conv,
+          _decryptedPreview: decryptConversationPreview(conv, {
+            myPrivateKey,
+            myUserId: currentUser.id,
+          }),
+        }));
+        setConversations(decryptedList);
       } catch (err) {
         console.warn('Failed to load conversations:', err.message);
       } finally {
@@ -41,7 +53,7 @@ export default function ChatsListScreen({
         if (isPull) setRefreshing(false);
       }
     },
-    [currentUser?.id]
+    [currentUser?.id, myPrivateKey]
   );
 
   useEffect(() => {
@@ -108,7 +120,7 @@ export default function ChatsListScreen({
     const q = searchQuery.toLowerCase();
     const name = (c.peer?.display_name || c.group_name || '').toLowerCase();
     const phone = (c.peer?.phone_number || '').toLowerCase();
-    const lastMsg = (c.last_message_text || '').toLowerCase();
+    const lastMsg = (c._decryptedPreview || '').toLowerCase();
     return name.includes(q) || phone.includes(q) || lastMsg.includes(q);
   });
 
@@ -154,9 +166,9 @@ export default function ChatsListScreen({
 
           <View style={styles.bottomLine}>
             <Text style={[styles.lastMessage, { color: theme.textSecondary }]} numberOfLines={1}>
-              {item.last_message_text
-                ? `${isLastMine ? 'You: ' : ''}${item.last_message_text}`
-                : `Tap to chat with ${peer.phone_number || title}`}
+              {item._decryptedPreview
+                ? `${isLastMine ? 'You: ' : ''}${item._decryptedPreview}`
+                : `🔒 Tap to chat with ${peer.phone_number || title}`}
             </Text>
 
             {item.unreadCount > 0 ? (

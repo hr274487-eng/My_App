@@ -1,7 +1,77 @@
-import React from 'react';
-import { View, Text, TouchableOpacity, Image, StyleSheet } from 'react-native';
+import React, { useState, useEffect } from 'react';
+import { View, Text, TouchableOpacity, Image, ActivityIndicator, StyleSheet } from 'react-native';
 import StatusTicks from './StatusTicks';
 import { formatMessageTime } from '../utils/phone';
+import { downloadAndDecryptMedia } from '../services/chatService';
+
+function EncryptedChatImage({ mediaMeta, onPressImage, theme }) {
+  const [resolvedUri, setResolvedUri] = useState(
+    mediaMeta?.encrypted ? null : mediaMeta?.mediaUrl || null
+  );
+  const [loading, setLoading] = useState(!!mediaMeta?.encrypted);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!mediaMeta?.mediaUrl) return undefined;
+    if (!mediaMeta.encrypted) {
+      setResolvedUri(mediaMeta.mediaUrl);
+      setLoading(false);
+      return undefined;
+    }
+
+    setLoading(true);
+    setFailed(false);
+    downloadAndDecryptMedia(mediaMeta)
+      .then(uri => {
+        if (active) {
+          setResolvedUri(uri);
+          setLoading(false);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setFailed(true);
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [mediaMeta]);
+
+  if (loading) {
+    return (
+      <View style={[styles.imagePlaceholder, { backgroundColor: 'rgba(0,0,0,0.12)' }]}>
+        <ActivityIndicator size="small" color={theme.primaryAccent} />
+        <Text style={[styles.placeholderText, { color: theme.textMuted }]}>
+          Decrypting photo...
+        </Text>
+      </View>
+    );
+  }
+
+  if (failed || !resolvedUri) {
+    return (
+      <View style={[styles.imagePlaceholder, { backgroundColor: 'rgba(0,0,0,0.12)' }]}>
+        <Text style={[styles.placeholderText, { color: theme.danger }]}>
+          🔒 Unable to decrypt photo
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <TouchableOpacity
+      activeOpacity={0.9}
+      onPress={() => onPressImage && onPressImage(resolvedUri)}
+      style={styles.imageWrap}
+    >
+      <Image source={{ uri: resolvedUri }} style={styles.image} resizeMode="cover" />
+    </TouchableOpacity>
+  );
+}
 
 export default function ChatBubble({
   message,
@@ -13,6 +83,11 @@ export default function ChatBubble({
 }) {
   const bubbleBg = isMine ? theme.bubbleOut : theme.bubbleIn;
   const textColor = isMine ? theme.bubbleOutText : theme.bubbleInText;
+  const displayText =
+    message._displayText !== undefined ? message._displayText : message.content;
+  const mediaMeta =
+    message._mediaMeta ||
+    (message.media_url ? { mediaUrl: message.media_url, encrypted: false } : null);
 
   return (
     <View style={[styles.row, isMine ? styles.rowRight : styles.rowLeft]}>
@@ -50,23 +125,24 @@ export default function ChatBubble({
           </Text>
         ) : (
           <>
-            {message.message_type === 'image' && message.media_url ? (
-              <TouchableOpacity
-                activeOpacity={0.9}
-                onPress={() => onPressImage && onPressImage(message.media_url)}
-                style={styles.imageWrap}
-              >
-                <Image source={{ uri: message.media_url }} style={styles.image} resizeMode="cover" />
-              </TouchableOpacity>
+            {message.message_type === 'image' && mediaMeta?.mediaUrl ? (
+              <EncryptedChatImage
+                mediaMeta={mediaMeta}
+                onPressImage={onPressImage}
+                theme={theme}
+              />
             ) : null}
 
-            {message.content ? (
-              <Text style={[styles.msgText, { color: textColor }]}>{message.content}</Text>
+            {displayText ? (
+              <Text style={[styles.msgText, { color: textColor }]}>{displayText}</Text>
             ) : null}
           </>
         )}
 
         <View style={styles.metaRow}>
+          {message.is_encrypted && !message.is_deleted ? (
+            <Text style={[styles.lockIcon, { color: theme.textMuted }]}>🔒 </Text>
+          ) : null}
           <Text style={[styles.timeText, { color: theme.textMuted }]}>
             {formatMessageTime(message.created_at)}
           </Text>
@@ -133,6 +209,22 @@ const styles = StyleSheet.create({
     width: 220,
     height: 180,
     borderRadius: 8,
+  },
+  imagePlaceholder: {
+    width: 220,
+    height: 140,
+    borderRadius: 8,
+    marginBottom: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  placeholderText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  lockIcon: {
+    fontSize: 9.5,
   },
   msgText: {
     fontSize: 15,

@@ -22,9 +22,12 @@ import {
   sendMessage,
   deleteMessageForEveryone,
   markConversationRead,
-  uploadChatMedia,
+  uploadEncryptedChatMedia,
+  decryptMessageRecord,
 } from '../services/chatService';
 import { getSupabase } from '../services/supabase';
+import { fetchProfileById } from '../services/authService';
+import { computeSafetyNumber } from '../services/cryptoService';
 import { formatLastSeen } from '../utils/phone';
 import { playMessagePing } from '../services/notificationService';
 
@@ -32,6 +35,7 @@ export default function ChatRoomScreen({
   route,
   navigation,
   currentUser,
+  myPrivateKey,
   soundEnabled,
   theme,
 }) {
@@ -44,23 +48,42 @@ export default function ChatRoomScreen({
   const [replyTo, setReplyTo] = useState(null);
   const [selectedMsg, setSelectedMsg] = useState(null);
   const [previewImageUrl, setPreviewImageUrl] = useState(null);
+  const [securityModalVisible, setSecurityModalVisible] = useState(false);
   const [peerTyping, setPeerTyping] = useState(false);
 
   const channelRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const peerTypingTimeoutRef = useRef(null);
 
+  const decryptItem = useCallback(
+    (msg, peerPubOverride) =>
+      decryptMessageRecord(msg, {
+        myPrivateKey,
+        peerPublicKey: peerPubOverride || peer?.public_key,
+        myUserId: currentUser?.id,
+      }),
+    [myPrivateKey, peer?.public_key, currentUser?.id]
+  );
+
   const loadInitialMessages = useCallback(async () => {
     try {
+      let activePeerPub = peer?.public_key;
+      if (peer?.id && !activePeerPub) {
+        const freshPeer = await fetchProfileById(peer.id);
+        if (freshPeer) {
+          setPeer(freshPeer);
+          activePeerPub = freshPeer.public_key;
+        }
+      }
       const list = await fetchMessages(conversationId, 80);
-      setMessages(list);
+      setMessages(list.map(m => decryptItem(m, activePeerPub)));
       await markConversationRead(conversationId);
     } catch (err) {
       console.warn('Load messages failed:', err.message);
     } finally {
       setLoading(false);
     }
-  }, [conversationId]);
+  }, [conversationId, peer?.id, peer?.public_key, decryptItem]);
 
   useEffect(() => {
     loadInitialMessages();
@@ -88,12 +111,13 @@ export default function ChatRoomScreen({
             payload => {
               const incoming = payload.new;
               if (!incoming) return;
+              const decrypted = decryptItem(incoming);
 
               setMessages(prev => {
                 // Replace optimistic message or avoid duplicates
-                const exists = prev.some(m => m.id === incoming.id);
+                const exists = prev.some(m => m.id === decrypted.id);
                 if (exists) return prev;
-                return [incoming, ...prev];
+                return [decrypted, ...prev];
               });
 
               if (incoming.sender_id !== currentUser?.id) {
@@ -114,8 +138,9 @@ export default function ChatRoomScreen({
             payload => {
               const updated = payload.new;
               if (!updated) return;
+              const decrypted = decryptItem(updated);
               setMessages(prev =>
-                prev.map(m => (m.id === updated.id ? { ...m, ...updated } : m))
+                prev.map(m => (m.id === decrypted.id ? { ...m, ...decrypted } : m))
               );
             }
           )
@@ -160,7 +185,7 @@ export default function ChatRoomScreen({
           .catch(() => {});
       }
     };
-  }, [conversationId, currentUser?.id, peer?.id, soundEnabled]);
+  }, [conversationId, currentUser?.id, peer?.id, soundEnabled, decryptItem]);
 
   const emitTyping = isTyping => {
     if (!channelRef.current || !currentUser?.id) return;
@@ -191,6 +216,8 @@ export default function ChatRoomScreen({
       conversation_id: conversationId,
       sender_id: currentUser.id,
       content,
+      _displayText: content,
+      is_encrypted: true,
       message_type: 'text',
       reply_to_id: replyId,
       status: 'sent',
@@ -211,6 +238,9 @@ export default function ChatRoomScreen({
         content,
         messageType: 'text',
         replyToId: replyId,
+        myPrivateKey,
+        myPublicKey: currentUser.public_key,
+        peerPublicKey: peer?.public_key,
       });
 
       setMessages(prev => {
@@ -219,12 +249,24 @@ export default function ChatRoomScreen({
       });
     } catch (err) {
       setMessages(prev => prev.filter(m => m.id !== tempId));
-      Alert.alert('Send Failed', err.message || 'Could not send message.');
+      Alert.alert('Send Failed', err.message || 'Could not send encrypted message.');
     }
   };
 
   const handlePickImage = async () => {
     try {
+      if (!myPrivateKey || !currentUser?.public_key) {
+        Alert.alert('E2EE Not Ready', 'Please sign out and sign back in to initialize encryption.');
+        return;
+      }
+      if (!peer?.public_key) {
+        Alert.alert(
+          'Recipient E2EE Pending',
+          'Recipient has not enabled End-to-End Encryption yet. Ask them to sign in once.'
+        );
+        return;
+      }
+
       const res = await launchImageLibrary({
         mediaType: 'photo',
         quality: 0.75,
@@ -235,11 +277,11 @@ export default function ChatRoomScreen({
 
       const asset = res.assets[0];
       setSendingImage(true);
-      const mediaUrl = await uploadChatMedia({
+      const mediaMeta = await uploadEncryptedChatMedia({
         uri: asset.uri,
         mimeType: asset.type || 'image/jpeg',
-        fileName: asset.fileName || 'photo.jpg',
         userId: currentUser.id,
+        conversationId,
       });
 
       const saved = await sendMessage({
@@ -247,8 +289,11 @@ export default function ChatRoomScreen({
         senderId: currentUser.id,
         content: text.trim(),
         messageType: 'image',
-        mediaUrl,
+        mediaMeta,
         replyToId: replyTo?.id || null,
+        myPrivateKey,
+        myPublicKey: currentUser.public_key,
+        peerPublicKey: peer.public_key,
       });
 
       setText('');
@@ -258,7 +303,7 @@ export default function ChatRoomScreen({
         return [saved, ...filtered];
       });
     } catch (err) {
-      Alert.alert('Photo Error', err.message || 'Unable to upload photo.');
+      Alert.alert('Photo Error', err.message || 'Unable to encrypt & upload photo.');
     } finally {
       setSendingImage(false);
     }
@@ -269,7 +314,7 @@ export default function ChatRoomScreen({
     const target = selectedMsg;
     setSelectedMsg(null);
     try {
-      const updated = await deleteMessageForEveryone(target.id);
+      const updated = decryptItem(await deleteMessageForEveryone(target.id));
       setMessages(prev => prev.map(m => (m.id === updated.id ? updated : m)));
     } catch (err) {
       Alert.alert('Delete Failed', err.message || 'Unable to delete message.');
@@ -280,15 +325,21 @@ export default function ChatRoomScreen({
     if (!msg.reply_to_id) return null;
     const quoted = messages.find(m => m.id === msg.reply_to_id);
     if (!quoted) return { senderLabel: 'Message', text: 'Original message' };
+    const quotedText = quoted._displayText !== undefined ? quoted._displayText : quoted.content;
     return {
       senderLabel: quoted.sender_id === currentUser?.id ? 'You' : peer.display_name || 'Contact',
       text: quoted.is_deleted
         ? 'Deleted message'
         : quoted.message_type === 'image'
-        ? '📷 Photo'
-        : quoted.content,
+        ? quotedText
+          ? `📷 ${quotedText}`
+          : '📷 Photo'
+        : quotedText,
     };
   };
+
+  const safetyNumber = computeSafetyNumber(currentUser?.public_key, peer?.public_key);
+  const e2eeReady = Boolean(myPrivateKey && currentUser?.public_key && peer?.public_key);
 
   const peerName = peer.display_name || peer.phone_number || 'Chat';
   const headerSubtitle = peerTyping
@@ -333,6 +384,14 @@ export default function ChatRoomScreen({
             {headerSubtitle}
           </Text>
         </View>
+
+        <TouchableOpacity
+          style={styles.e2eeBadgeBtn}
+          onPress={() => setSecurityModalVisible(true)}
+          activeOpacity={0.75}
+        >
+          <Text style={styles.e2eeBadgeText}>{e2eeReady ? '🔒 E2EE' : '⚠️ Keys'}</Text>
+        </TouchableOpacity>
       </View>
 
       {/* Messages List */}
@@ -360,7 +419,7 @@ export default function ChatRoomScreen({
             <View style={styles.emptyChat}>
               <View style={[styles.emptyPill, { backgroundColor: theme.surface }]}>
                 <Text style={[styles.emptyText, { color: theme.textSecondary }]}>
-                  Say hi to {peerName} ({peer.phone_number})! Messages are synced live via Supabase.
+                  🔒 Messages and photos with {peerName} are end-to-end encrypted (X25519 + AES-256-GCM). Not even the server can read them.
                 </Text>
               </View>
             </View>
@@ -382,7 +441,11 @@ export default function ChatRoomScreen({
               Replying to {replyTo.sender_id === currentUser?.id ? 'Yourself' : peerName}
             </Text>
             <Text style={[styles.replyBarBody, { color: theme.textSecondary }]} numberOfLines={1}>
-              {replyTo.message_type === 'image' ? '📷 Photo' : replyTo.content}
+              {replyTo.message_type === 'image'
+                ? '📷 Photo'
+                : replyTo._displayText !== undefined
+                ? replyTo._displayText
+                : replyTo.content}
             </Text>
           </View>
           <TouchableOpacity onPress={() => setReplyTo(null)} style={{ padding: 6 }}>
@@ -462,11 +525,14 @@ export default function ChatRoomScreen({
               <Text style={[styles.sheetText, { color: theme.textPrimary }]}>↩️ Reply</Text>
             </TouchableOpacity>
 
-            {selectedMsg?.content ? (
+            {(selectedMsg?._displayText || selectedMsg?.content) && !selectedMsg?.is_deleted ? (
               <TouchableOpacity
                 style={[styles.sheetItem, { borderBottomColor: theme.border }]}
                 onPress={async () => {
-                  const content = selectedMsg.content;
+                  const content =
+                    selectedMsg._displayText !== undefined
+                      ? selectedMsg._displayText
+                      : selectedMsg.content;
                   setSelectedMsg(null);
                   await Share.share({ message: content });
                 }}
@@ -503,6 +569,49 @@ export default function ChatRoomScreen({
           ) : null}
         </View>
       </Modal>
+
+      {/* End-to-End Encryption Safety Number Modal */}
+      <Modal
+        visible={securityModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSecurityModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.securityCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+            <Text style={[styles.securityTitle, { color: theme.textPrimary }]}>
+              🔒 End-to-End Encrypted
+            </Text>
+            <Text style={[styles.securityDesc, { color: theme.textSecondary }]}>
+              Messages and photos in this chat are encrypted on your device using X25519 + HKDF-SHA256 + AES-256-GCM before being uploaded to Supabase.
+            </Text>
+
+            {safetyNumber ? (
+              <View style={[styles.safetyBox, { backgroundColor: theme.inputBg, borderColor: theme.border }]}>
+                <Text style={[styles.safetyLabel, { color: theme.textMuted }]}>
+                  VERIFY SAFETY NUMBER WITH {peerName.toUpperCase()}
+                </Text>
+                <Text style={[styles.safetyDigits, { color: theme.primaryAccent }]}>
+                  {safetyNumber}
+                </Text>
+              </View>
+            ) : (
+              <Text style={[styles.securityWarn, { color: theme.danger }]}>
+                {!peer?.public_key
+                  ? `${peerName} has not initialized their E2EE keypair yet. Ask them to sign in once.`
+                  : 'Your local E2EE key is not loaded. Sign out and sign back in.'}
+              </Text>
+            )}
+
+            <TouchableOpacity
+              style={[styles.securityCloseBtn, { backgroundColor: theme.primary }]}
+              onPress={() => setSecurityModalVisible(false)}
+            >
+              <Text style={styles.securityCloseText}>Done</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -525,6 +634,18 @@ const styles = StyleSheet.create({
   headerMeta: { flex: 1, marginLeft: 10 },
   headerTitle: { fontSize: 16.5, fontWeight: '700' },
   headerSub: { fontSize: 12, marginTop: 1 },
+  e2eeBadgeBtn: {
+    backgroundColor: 'rgba(37, 211, 102, 0.16)',
+    borderRadius: 12,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    marginLeft: 6,
+  },
+  e2eeBadgeText: {
+    color: '#d9fdd3',
+    fontSize: 11,
+    fontWeight: '700',
+  },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   listContent: { paddingVertical: 10 },
   emptyChat: {
@@ -616,4 +737,53 @@ const styles = StyleSheet.create({
     padding: 10,
   },
   fullImage: { width: '100%', height: '80%' },
+  securityCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 18,
+  },
+  securityTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  securityDesc: {
+    fontSize: 13.5,
+    lineHeight: 19,
+    marginBottom: 14,
+  },
+  safetyBox: {
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 16,
+    alignItems: 'center',
+  },
+  safetyLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    marginBottom: 8,
+    letterSpacing: 0.5,
+  },
+  safetyDigits: {
+    fontSize: 14,
+    fontWeight: '700',
+    textAlign: 'center',
+    lineHeight: 22,
+  },
+  securityWarn: {
+    fontSize: 13,
+    lineHeight: 18,
+    marginBottom: 16,
+  },
+  securityCloseBtn: {
+    borderRadius: 10,
+    paddingVertical: 11,
+    alignItems: 'center',
+  },
+  securityCloseText: {
+    color: '#ffffff',
+    fontWeight: '700',
+    fontSize: 14.5,
+  },
 });

@@ -89,7 +89,7 @@ export default function ProfileSettingsScreen({
         text: 'Sign Out',
         style: 'destructive',
         onPress: async () => {
-          await signOutUser();
+          await signOutUser(profile?.id);
           onSignedOut && onSignedOut();
         },
       },
@@ -199,6 +199,18 @@ export default function ProfileSettingsScreen({
             ⚡ Supabase Connection Settings
           </Text>
         </TouchableOpacity>
+      </View>
+
+      {/* End-to-End Encryption Card */}
+      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+          🔒 End-to-End Encryption
+        </Text>
+        <Text style={[styles.switchSub, { color: theme.textSecondary, lineHeight: 18 }]}>
+          {profile?.public_key
+            ? `Active (X25519 + AES-256-GCM). Messages & photos are encrypted on your device before reaching Supabase.\nPublic Key: ${profile.public_key.slice(0, 18)}...`
+            : 'Key pending initialization — sign out and sign back in to generate your E2EE keypair.'}
+        </Text>
       </View>
 
       <TouchableOpacity

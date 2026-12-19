@@ -20,12 +20,19 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     display_name TEXT NOT NULL,
     about TEXT NOT NULL DEFAULT 'Hey there! I am using MyApp.',
     avatar_url TEXT,
+    public_key TEXT,
+    encrypted_private_key TEXT,
+    key_salt TEXT,
     is_online BOOLEAN NOT NULL DEFAULT false,
     last_seen TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     push_token TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
+
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS public_key TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS encrypted_private_key TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS key_salt TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_profiles_phone ON public.profiles(phone_number);
 CREATE INDEX IF NOT EXISTS idx_profiles_name ON public.profiles(display_name);
@@ -37,10 +44,17 @@ CREATE TABLE IF NOT EXISTS public.conversations (
     group_name TEXT,
     group_avatar TEXT,
     last_message_text TEXT,
+    last_message_is_encrypted BOOLEAN NOT NULL DEFAULT false,
+    last_message_nonce TEXT,
+    last_message_sender_pubkey TEXT,
     last_message_sender_id UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
     last_message_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
+
+ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS last_message_is_encrypted BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS last_message_nonce TEXT;
+ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS last_message_sender_pubkey TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_conversations_last_msg_at ON public.conversations(last_message_at DESC);
 
@@ -61,6 +75,10 @@ CREATE TABLE IF NOT EXISTS public.messages (
     conversation_id UUID NOT NULL REFERENCES public.conversations(id) ON DELETE CASCADE,
     sender_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
     content TEXT NOT NULL DEFAULT '',
+    nonce TEXT,
+    is_encrypted BOOLEAN NOT NULL DEFAULT false,
+    encryption_version SMALLINT NOT NULL DEFAULT 0,
+    sender_public_key TEXT,
     message_type TEXT NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'audio', 'file')),
     media_url TEXT,
     reply_to_id UUID REFERENCES public.messages(id) ON DELETE SET NULL,
@@ -68,6 +86,11 @@ CREATE TABLE IF NOT EXISTS public.messages (
     is_deleted BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
+
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS nonce TEXT;
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS is_encrypted BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS encryption_version SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS sender_public_key TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON public.messages(conversation_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON public.messages(sender_id);
@@ -91,9 +114,18 @@ CREATE OR REPLACE FUNCTION public.handle_new_message_preview()
 RETURNS TRIGGER AS $$
 DECLARE
     preview TEXT;
+    is_enc BOOLEAN := false;
+    msg_nonce TEXT := NULL;
+    sender_pk TEXT := NULL;
 BEGIN
     IF NEW.is_deleted THEN
         preview := 'This message was deleted';
+    ELSIF COALESCE(NEW.is_encrypted, false) THEN
+        -- Store ciphertext untouched so only conversation members can decrypt the preview locally
+        preview := NEW.content;
+        is_enc := true;
+        msg_nonce := NEW.nonce;
+        sender_pk := NEW.sender_public_key;
     ELSIF NEW.message_type = 'image' THEN
         preview := CASE WHEN length(trim(NEW.content)) > 0 THEN 'Photo: ' || NEW.content ELSE 'Photo' END;
     ELSIF NEW.message_type = 'audio' THEN
@@ -106,6 +138,9 @@ BEGIN
 
     UPDATE public.conversations
     SET last_message_text = preview,
+        last_message_is_encrypted = is_enc,
+        last_message_nonce = msg_nonce,
+        last_message_sender_pubkey = sender_pk,
         last_message_sender_id = NEW.sender_id,
         last_message_at = NEW.created_at
     WHERE id = NEW.conversation_id;
@@ -116,7 +151,7 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public;
 
 DROP TRIGGER IF EXISTS tr_messages_update_conversation ON public.messages;
 CREATE TRIGGER tr_messages_update_conversation
-    AFTER INSERT OR UPDATE OF is_deleted, content ON public.messages
+    AFTER INSERT OR UPDATE OF is_deleted, content, is_encrypted, nonce ON public.messages
     FOR EACH ROW
     EXECUTE FUNCTION public.handle_new_message_preview();
 

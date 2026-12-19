@@ -1,5 +1,13 @@
 import { getSupabase } from './supabase';
 import { phoneToAuthEmail, isValidE164 } from '../utils/phone';
+import {
+  generateKeyPair,
+  saveLocalPrivateKey,
+  getLocalPrivateKey,
+  clearLocalPrivateKey,
+  wrapPrivateKeyWithPin,
+  unwrapPrivateKeyWithPin,
+} from './cryptoService';
 
 export async function getCurrentSession() {
   const supabase = await getSupabase();
@@ -47,11 +55,18 @@ export async function registerWithPhone({ phoneNumber, pin, displayName, about }
     );
   }
 
+  const keyPair = generateKeyPair();
+  const { encryptedPrivateKey, keySalt } = wrapPrivateKeyWithPin(keyPair.privateKeyB64, pin);
+  await saveLocalPrivateKey(data.user.id, keyPair.privateKeyB64);
+
   const profilePayload = {
     id: data.user.id,
     phone_number: phoneNumber,
     display_name: cleanName,
     about: (about || '').trim() || 'Hey there! I am using MyApp.',
+    public_key: keyPair.publicKeyB64,
+    encrypted_private_key: encryptedPrivateKey,
+    key_salt: keySalt,
     is_online: true,
     last_seen: new Date().toISOString(),
   };
@@ -69,7 +84,7 @@ export async function registerWithPhone({ phoneNumber, pin, displayName, about }
     throw profileErr;
   }
 
-  return { session: data.session, profile };
+  return { session: data.session, profile, privateKey: keyPair.privateKeyB64 };
 }
 
 export async function signInWithPhone({ phoneNumber, pin }) {
@@ -94,8 +109,15 @@ export async function signInWithPhone({ phoneNumber, pin }) {
 
   // Ensure profile exists
   let profile = await fetchProfileById(data.user.id);
+  let privateKey = await getLocalPrivateKey(data.user.id);
+
   if (!profile) {
     const meta = data.user.user_metadata || {};
+    const keyPair = generateKeyPair();
+    const { encryptedPrivateKey, keySalt } = wrapPrivateKeyWithPin(keyPair.privateKeyB64, pin);
+    privateKey = keyPair.privateKeyB64;
+    await saveLocalPrivateKey(data.user.id, privateKey);
+
     const { data: created, error: createErr } = await supabase
       .from('profiles')
       .upsert(
@@ -104,6 +126,9 @@ export async function signInWithPhone({ phoneNumber, pin }) {
           phone_number: meta.phone_number || phoneNumber,
           display_name: meta.display_name || phoneNumber,
           about: 'Hey there! I am using MyApp.',
+          public_key: keyPair.publicKeyB64,
+          encrypted_private_key: encryptedPrivateKey,
+          key_salt: keySalt,
           is_online: true,
           last_seen: new Date().toISOString(),
         },
@@ -114,10 +139,37 @@ export async function signInWithPhone({ phoneNumber, pin }) {
     if (createErr) throw createErr;
     profile = created;
   } else {
-    await setOnlineStatus(true);
+    // Restore private key from PIN-encrypted backup if signing in on a new device / after reinstall
+    if (!privateKey && profile.encrypted_private_key && profile.key_salt) {
+      try {
+        privateKey = unwrapPrivateKeyWithPin(profile.encrypted_private_key, profile.key_salt, pin);
+        if (privateKey) {
+          await saveLocalPrivateKey(data.user.id, privateKey);
+        }
+      } catch {
+        // Ignore unwrap failure and regenerate if needed below
+      }
+    }
+
+    // Upgrade older pre-E2EE accounts automatically on first sign-in
+    if (!profile.public_key || !privateKey) {
+      const keyPair = generateKeyPair();
+      const { encryptedPrivateKey, keySalt } = wrapPrivateKeyWithPin(keyPair.privateKeyB64, pin);
+      privateKey = keyPair.privateKeyB64;
+      await saveLocalPrivateKey(data.user.id, privateKey);
+      profile = await updateMyProfile(data.user.id, {
+        public_key: keyPair.publicKeyB64,
+        encrypted_private_key: encryptedPrivateKey,
+        key_salt: keySalt,
+        is_online: true,
+        last_seen: new Date().toISOString(),
+      });
+    } else {
+      await setOnlineStatus(true);
+    }
   }
 
-  return { session: data.session, profile };
+  return { session: data.session, profile, privateKey };
 }
 
 export async function fetchProfileById(userId) {
@@ -166,9 +218,16 @@ export async function setOnlineStatus(isOnline) {
   }
 }
 
-export async function signOutUser() {
+export async function loadLocalE2EEKey(userId) {
+  return getLocalPrivateKey(userId);
+}
+
+export async function signOutUser(userId) {
   try {
     await setOnlineStatus(false);
+    if (userId) {
+      await clearLocalPrivateKey(userId);
+    }
   } finally {
     const supabase = await getSupabase();
     await supabase.auth.signOut();

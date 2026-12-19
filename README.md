@@ -5,12 +5,13 @@ A modern React Native Android messaging app powered by **Supabase** (Auth, Postg
 ## Features
 - **Phone Number Registration & Login:** Register with your phone number (normalized E.164 format e.g. `+923001234567`) and 6+ character PIN/Password.
 - **Find Registered Accounts by Phone Number:** Search any registered account in Supabase by phone number or display name and start a direct 1-on-1 chat.
+- **True End-to-End Encryption (E2EE):** On-device **X25519 + HKDF-SHA256 + AES-256-GCM** encryption for all chat messages and shared photos (with per-file random `mediaKey` + SHA-256 integrity checks, PIN-encrypted key recovery, and a 60-digit Safety Number verifier).
 - **Real-Time Messaging:** Instant message delivery via Supabase Realtime WebSockets (no polling!).
 - **Modern Chat UX:**
   - Read receipts (`✓` Sent, `✓✓` Delivered, blue `✓✓` Read)
   - Live `"typing..."` indicator & Online / Last Seen status
   - Long-press to **Reply (Quote)**, **Share**, or **Delete for Everyone**
-  - Send **Images / Photos** stored in Supabase Storage (`chat-media`)
+  - Send **End-to-End Encrypted Photos** stored as `.enc` blobs in Supabase Storage (`chat-media`)
   - Unread message count badges & Dark/Light WhatsApp-inspired theme
 
 ## Quick Setup
