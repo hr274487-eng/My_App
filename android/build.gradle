@@ -25,3 +25,18 @@ allprojects {
         mavenCentral()
     }
 }
+
+subprojects {
+    afterEvaluate { project ->
+        if (project.hasProperty("android") && project.android.namespace == null) {
+            def manifestFile = project.file("src/main/AndroidManifest.xml")
+            if (manifestFile.exists()) {
+                def manifest = new XmlSlurper().parse(manifestFile)
+                def pkg = manifest.@package.toString()
+                if (pkg) {
+                    project.android.namespace = pkg
+                }
+            }
+        }
+    }
+}

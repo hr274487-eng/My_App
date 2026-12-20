@@ -5,8 +5,6 @@ import {
   ActivityIndicator,
   StatusBar,
   AppState,
-  Platform,
-  PermissionsAndroid,
   StyleSheet,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -26,7 +24,19 @@ import {
   loadLocalE2EEKey,
 } from './src/services/authService';
 import { getSupabase } from './src/services/supabase';
-import { decryptMessageRecord, markMessageDelivered } from './src/services/chatService';
+import {
+  decryptMessageRecord,
+  markMessageDelivered,
+  flushPendingLocalMessages,
+  downloadAndDecryptMedia,
+} from './src/services/chatService';
+import {
+  initLocalDb,
+  upsertLocalMessages,
+  updateLocalConversationPreview,
+  clearLocalDatabase,
+} from './src/services/localDb';
+import { requestFirstRunPermissions } from './src/services/permissionsService';
 import {
   setActiveNotificationUserId,
   registerFcmPushToken,
@@ -204,6 +214,7 @@ export default function App() {
           loadLocalE2EEKey(session.user.id),
         ]);
         if (userProfile) {
+          await initLocalDb(userProfile.id);
           await setActiveNotificationUserId(userProfile.id);
           setProfile(userProfile);
           setPrivateKey(localPriv || null);
@@ -221,22 +232,32 @@ export default function App() {
     bootstrap();
   }, [bootstrap]);
 
-  // Request Android 13+ Notification permission
+  // Request local storage, contacts, and notification permissions on first run
   useEffect(() => {
-    if (Platform.OS === 'android' && Platform.Version >= 33) {
-      PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => {});
-    }
+    requestFirstRunPermissions(false);
   }, []);
 
-  // Track foreground / background online presence
+  // Track foreground / background online presence & flush offline queue
   useEffect(() => {
     if (!profile?.id) return undefined;
+    flushPendingLocalMessages({
+      currentUserId: profile.id,
+      myPrivateKey: privateKey,
+      myPublicKey: profile.public_key,
+    });
     const sub = AppState.addEventListener('change', nextState => {
       appStateRef.current = nextState;
       setOnlineStatus(nextState === 'active');
+      if (nextState === 'active') {
+        flushPendingLocalMessages({
+          currentUserId: profile.id,
+          myPrivateKey: privateKey,
+          myPublicKey: profile.public_key,
+        });
+      }
     });
     return () => sub.remove();
-  }, [profile?.id]);
+  }, [profile?.id, profile?.public_key, privateKey]);
 
   // Register FCM token + notification tap handlers when logged in
   useEffect(() => {
@@ -316,6 +337,25 @@ export default function App() {
                       : '📷 Photo'
                     : decrypted._displayText || '🔒 New encrypted message';
 
+                // Persist decrypted message & auto-save decrypted photo to Media/My App chat photos
+                upsertLocalMessages([decrypted], profile.id).catch(() => {});
+                updateLocalConversationPreview(
+                  {
+                    conversationId: incoming.conversation_id,
+                    peer: sender,
+                    text: previewText,
+                    senderId: incoming.sender_id,
+                    createdAt: incoming.created_at,
+                    incrementUnread: true,
+                  },
+                  profile.id
+                ).catch(() => {});
+                if (decrypted._mediaMeta?.mediaUrl) {
+                  downloadAndDecryptMedia(decrypted._mediaMeta, incoming.id, profile.id).catch(
+                    () => {}
+                  );
+                }
+
                 triggerIncomingMessageAlert(
                   senderName,
                   previewText,
@@ -374,8 +414,9 @@ export default function App() {
       {!profile ? (
         <PhoneAuthScreen
           theme={theme}
-          onAuthSuccess={res => {
+          onAuthSuccess={async res => {
             if (res?.profile) {
+              await initLocalDb(res.profile.id).catch(() => {});
               setActiveNotificationUserId(res.profile.id).catch(() => {});
               setPrivateKey(res.privateKey || null);
               setProfile(res.profile);
@@ -403,7 +444,8 @@ export default function App() {
                   onToggleTheme={handleToggleTheme}
                   soundEnabled={soundEnabled}
                   onToggleSound={handleToggleSound}
-                  onSignedOut={() => {
+                  onSignedOut={async () => {
+                    await clearLocalDatabase(profile?.id);
                     setActiveNotificationUserId(null).catch(() => {});
                     setProfile(null);
                     setPrivateKey(null);

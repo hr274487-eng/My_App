@@ -4,25 +4,30 @@ import StatusTicks from './StatusTicks';
 import { formatMessageTime } from '../utils/phone';
 import { downloadAndDecryptMedia } from '../services/chatService';
 
-function EncryptedChatImage({ mediaMeta, onPressImage, theme }) {
-  const [resolvedUri, setResolvedUri] = useState(
-    mediaMeta?.encrypted ? null : mediaMeta?.mediaUrl || null
-  );
-  const [loading, setLoading] = useState(!!mediaMeta?.encrypted);
+function EncryptedChatImage({ mediaMeta, messageId, currentUserId, onPressImage, theme }) {
+  const initialUri = mediaMeta?.localPath
+    ? mediaMeta.localPath
+    : mediaMeta?.encrypted
+    ? null
+    : mediaMeta?.mediaUrl || null;
+  const [resolvedUri, setResolvedUri] = useState(initialUri);
+  const [loading, setLoading] = useState(!initialUri && !!mediaMeta?.encrypted);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let active = true;
-    if (!mediaMeta?.mediaUrl) return undefined;
-    if (!mediaMeta.encrypted) {
+    if (!mediaMeta?.mediaUrl && !mediaMeta?.localPath) return undefined;
+    if (!mediaMeta.encrypted && mediaMeta.mediaUrl && !mediaMeta.localPath) {
       setResolvedUri(mediaMeta.mediaUrl);
       setLoading(false);
       return undefined;
     }
 
-    setLoading(true);
+    if (!mediaMeta.localPath) {
+      setLoading(true);
+    }
     setFailed(false);
-    downloadAndDecryptMedia(mediaMeta)
+    downloadAndDecryptMedia(mediaMeta, messageId, currentUserId)
       .then(uri => {
         if (active) {
           setResolvedUri(uri);
@@ -39,7 +44,7 @@ function EncryptedChatImage({ mediaMeta, onPressImage, theme }) {
     return () => {
       active = false;
     };
-  }, [mediaMeta]);
+  }, [mediaMeta, messageId, currentUserId]);
 
   if (loading) {
     return (
@@ -75,6 +80,7 @@ function EncryptedChatImage({ mediaMeta, onPressImage, theme }) {
 
 export default function ChatBubble({
   message,
+  currentUserId,
   isMine,
   replyPreview,
   onLongPress,
@@ -125,9 +131,11 @@ export default function ChatBubble({
           </Text>
         ) : (
           <>
-            {message.message_type === 'image' && mediaMeta?.mediaUrl ? (
+            {message.message_type === 'image' && (mediaMeta?.mediaUrl || mediaMeta?.localPath) ? (
               <EncryptedChatImage
                 mediaMeta={mediaMeta}
+                messageId={message.id}
+                currentUserId={currentUserId}
                 onPressImage={onPressImage}
                 theme={theme}
               />

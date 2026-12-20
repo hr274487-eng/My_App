@@ -21,6 +21,8 @@ import {
   pulseMessageVibration,
   openNotificationSettings,
 } from '../services/notificationService';
+import { getAppMediaPhotosDir } from '../services/mediaStorageService';
+import { requestFirstRunPermissions } from '../services/permissionsService';
 
 export default function ProfileSettingsScreen({
   profile,
@@ -252,6 +254,30 @@ export default function ProfileSettingsScreen({
         >
           <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
             ⚙️ Open Android Notification Settings
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Local Database & Media Storage Card */}
+      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+          💾 Local Chat Database & Photos
+        </Text>
+        <Text style={[styles.switchSub, { color: theme.textSecondary, lineHeight: 18 }]}>
+          Decrypted chats are cached in local SQLite for instant loading. Received photos are saved automatically to:
+          {'\n'}
+          {getAppMediaPhotosDir()}
+        </Text>
+
+        <TouchableOpacity
+          style={[styles.secondaryBtn, { borderColor: theme.border, backgroundColor: theme.inputBg }]}
+          onPress={async () => {
+            await requestFirstRunPermissions(true);
+            Alert.alert('Permissions', 'Storage, Contacts, and Notification permissions checked.');
+          }}
+        >
+          <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
+            🔐 Grant Storage & Contacts Permissions
           </Text>
         </TouchableOpacity>
       </View>

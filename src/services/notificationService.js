@@ -3,6 +3,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getSupabase } from './supabase';
 import { decryptChatPayload, getLocalPrivateKey } from './cryptoService';
 import { markMessageDelivered } from './chatService';
+import {
+  initLocalDb,
+  upsertLocalMessages,
+  updateLocalConversationPreview,
+} from './localDb';
 
 const { NativeAlertModule } = NativeModules;
 const ACTIVE_USER_ID_KEY = '@myapp_active_user_id';
@@ -161,27 +166,71 @@ export async function handleBackgroundFcmMessage(remoteMessage) {
   const senderName = data.senderName || 'New Message';
   const conversationId = data.conversationId || '';
   let previewText = '🔒 New encrypted message';
+  let decryptedPayload = null;
+  let myUserId = null;
 
   try {
-    const myUserId = await AsyncStorage.getItem(ACTIVE_USER_ID_KEY);
+    myUserId = await AsyncStorage.getItem(ACTIVE_USER_ID_KEY);
     if (myUserId && data.isEncrypted === 'true' && data.content && data.nonce && data.senderPublicKey) {
       const myPrivateKey = await getLocalPrivateKey(myUserId);
       if (myPrivateKey) {
-        const payload = decryptChatPayload({
+        decryptedPayload = decryptChatPayload({
           contentB64: data.content,
           nonceB64: data.nonce,
           myPrivateKeyB64: myPrivateKey,
           peerPublicKeyB64: data.senderPublicKey,
           conversationId,
         });
-        if (payload?.t === 'image') {
-          previewText = payload.text ? `📷 ${payload.text}` : '📷 Photo';
-        } else if (payload?.text) {
-          previewText = payload.text;
+        if (decryptedPayload?.t === 'image') {
+          previewText = decryptedPayload.text ? `📷 ${decryptedPayload.text}` : '📷 Photo';
+        } else if (decryptedPayload?.text) {
+          previewText = decryptedPayload.text;
         }
       }
     } else if (data.isEncrypted !== 'true' && data.content) {
       previewText = data.messageType === 'image' ? '📷 Photo' : data.content;
+    }
+
+    // Save decrypted message into local SQLite so opening the chat renders instantly
+    if (myUserId && data.messageId && conversationId) {
+      await initLocalDb(myUserId);
+      const nowIso = new Date().toISOString();
+      await upsertLocalMessages(
+        [
+          {
+            id: data.messageId,
+            conversation_id: conversationId,
+            sender_id: data.senderId || '',
+            message_type: data.messageType || 'text',
+            _displayText: decryptedPayload ? decryptedPayload.text || '' : previewText,
+            _mediaMeta: decryptedPayload?.mediaUrl
+              ? {
+                  mediaUrl: decryptedPayload.mediaUrl,
+                  mediaKey: decryptedPayload.mediaKey,
+                  mediaNonce: decryptedPayload.mediaNonce,
+                  sha256: decryptedPayload.sha256,
+                  mimeType: decryptedPayload.mimeType || 'image/jpeg',
+                  encrypted: true,
+                }
+              : null,
+            status: 'delivered',
+            is_deleted: false,
+            created_at: nowIso,
+            synced: 1,
+          },
+        ],
+        myUserId
+      );
+      await updateLocalConversationPreview(
+        {
+          conversationId,
+          text: previewText,
+          senderId: data.senderId || '',
+          createdAt: nowIso,
+          incrementUnread: true,
+        },
+        myUserId
+      );
     }
   } catch {
     previewText = '🔒 New encrypted message';

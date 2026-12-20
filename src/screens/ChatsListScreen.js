@@ -11,10 +11,10 @@ import {
 } from 'react-native';
 import Avatar from '../components/Avatar';
 import {
-  fetchMyConversations,
   markMessagesDelivered,
-  decryptConversationPreview,
+  syncConversationsLocalFirst,
 } from '../services/chatService';
+import { getLocalConversations } from '../services/localDb';
 import { getSupabase } from '../services/supabase';
 import { formatChatListTime } from '../utils/phone';
 
@@ -35,16 +35,14 @@ export default function ChatsListScreen({
       if (!currentUser?.id) return;
       if (isPull) setRefreshing(true);
       try {
+        const cached = await getLocalConversations(currentUser.id);
+        if (cached.length > 0) {
+          setConversations(cached);
+          setLoading(false);
+        }
         await markMessagesDelivered();
-        const list = await fetchMyConversations(currentUser.id);
-        const decryptedList = list.map(conv => ({
-          ...conv,
-          _decryptedPreview: decryptConversationPreview(conv, {
-            myPrivateKey,
-            myUserId: currentUser.id,
-          }),
-        }));
-        setConversations(decryptedList);
+        const syncedList = await syncConversationsLocalFirst(currentUser.id, myPrivateKey);
+        setConversations(syncedList);
       } catch (err) {
         console.warn('Failed to load conversations:', err.message);
       } finally {

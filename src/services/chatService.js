@@ -6,6 +6,20 @@ import {
   decryptMediaBytes,
   bytesToBase64,
 } from './cryptoService';
+import {
+  upsertLocalConversations,
+  getLocalConversations,
+  upsertLocalMessages,
+  getLocalMessages,
+  getLatestLocalMessageTimestamp,
+  getPendingUnsyncedMessages,
+  markLocalMessageSynced,
+  updateLocalMessageMediaPath,
+} from './localDb';
+import {
+  saveDecryptedPhotoToStorage,
+  fileExistsAtUri,
+} from './mediaStorageService';
 
 const decryptedMediaCache = new Map();
 
@@ -127,17 +141,97 @@ export async function fetchMyConversations(currentUserId) {
   }));
 }
 
-export async function fetchMessages(conversationId, limit = 80) {
+export async function fetchMessages(conversationId, limit = 80, afterIso = null) {
   const supabase = await getSupabase();
-  const { data, error } = await supabase
+  let q = supabase
     .from('messages')
     .select('*')
-    .eq('conversation_id', conversationId)
-    .order('created_at', { ascending: false })
-    .limit(limit);
+    .eq('conversation_id', conversationId);
+
+  if (afterIso) {
+    q = q.gt('created_at', afterIso);
+  }
+
+  const { data, error } = await q.order('created_at', { ascending: false }).limit(limit);
 
   if (error) throw error;
   return data || [];
+}
+
+export async function syncConversationsLocalFirst(currentUserId, myPrivateKey) {
+  const remoteList = await fetchMyConversations(currentUserId);
+  const decrypted = remoteList.map(conv => ({
+    ...conv,
+    _decryptedPreview: decryptConversationPreview(conv, {
+      myPrivateKey,
+      myUserId: currentUserId,
+    }),
+  }));
+  await upsertLocalConversations(decrypted, currentUserId);
+  return getLocalConversations(currentUserId);
+}
+
+export async function syncMessagesDeltaLocalFirst({
+  conversationId,
+  currentUserId,
+  myPrivateKey,
+  peerPublicKey,
+  limit = 80,
+}) {
+  const latestLocal = await getLatestLocalMessageTimestamp(conversationId, currentUserId);
+  const remoteRows = await fetchMessages(conversationId, limit, latestLocal);
+  if (remoteRows.length > 0) {
+    const decryptedRows = remoteRows.map(m =>
+      decryptMessageRecord(m, {
+        myPrivateKey,
+        peerPublicKey,
+        myUserId: currentUserId,
+      })
+    );
+    await upsertLocalMessages(decryptedRows, currentUserId);
+  }
+  return getLocalMessages(conversationId, limit, currentUserId);
+}
+
+export async function flushPendingLocalMessages({ currentUserId, myPrivateKey, myPublicKey }) {
+  if (!currentUserId || !myPrivateKey || !myPublicKey) return;
+  try {
+    const pending = await getPendingUnsyncedMessages(currentUserId);
+    if (!pending.length) return;
+    const supabase = await getSupabase();
+
+    for (const msg of pending) {
+      if (msg.message_type !== 'text') continue;
+      try {
+        const { data: partRow } = await supabase
+          .from('conversation_participants')
+          .select('profiles(public_key)')
+          .eq('conversation_id', msg.conversation_id)
+          .neq('user_id', currentUserId)
+          .limit(1)
+          .maybeSingle();
+
+        const peerPub = partRow?.profiles?.public_key;
+        if (!peerPub) continue;
+
+        const saved = await sendMessage({
+          conversationId: msg.conversation_id,
+          senderId: currentUserId,
+          content: msg.content,
+          messageType: 'text',
+          replyToId: msg.reply_to_id,
+          myPrivateKey,
+          myPublicKey,
+          peerPublicKey: peerPub,
+        });
+        await markLocalMessageSynced(msg.id, saved, currentUserId);
+      } catch {
+        // Keep queued until next connectivity flush
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export function decryptMessageRecord(msg, { myPrivateKey, peerPublicKey, myUserId }) {
@@ -404,7 +498,14 @@ export async function uploadEncryptedChatMedia({ uri, mimeType, userId, conversa
   };
 }
 
-export async function downloadAndDecryptMedia(mediaMeta) {
+export async function downloadAndDecryptMedia(mediaMeta, messageId = null, userId = null) {
+  if (mediaMeta?.localPath) {
+    const exists = await fileExistsAtUri(mediaMeta.localPath);
+    if (exists) {
+      return mediaMeta.localPath;
+    }
+  }
+
   if (!mediaMeta?.mediaUrl) return null;
   if (!mediaMeta.encrypted) return mediaMeta.mediaUrl;
 
@@ -427,12 +528,26 @@ export async function downloadAndDecryptMedia(mediaMeta) {
   });
 
   const mime = mediaMeta.mimeType || 'image/jpeg';
-  const dataUri = `data:${mime};base64,${bytesToBase64(plainBytes)}`;
 
-  if (decryptedMediaCache.size >= 50) {
-    const firstKey = decryptedMediaCache.keys().next().value;
-    decryptedMediaCache.delete(firstKey);
+  // Automatically save decrypted photo to app's Media/My App chat photos folder
+  try {
+    const localFileUri = await saveDecryptedPhotoToStorage({
+      bytes: plainBytes,
+      messageId: messageId || Date.now(),
+      mimeType: mime,
+    });
+    if (messageId && userId) {
+      await updateLocalMessageMediaPath(messageId, localFileUri, userId);
+    }
+    decryptedMediaCache.set(mediaMeta.mediaUrl, localFileUri);
+    return localFileUri;
+  } catch {
+    const dataUri = `data:${mime};base64,${bytesToBase64(plainBytes)}`;
+    if (decryptedMediaCache.size >= 50) {
+      const firstKey = decryptedMediaCache.keys().next().value;
+      decryptedMediaCache.delete(firstKey);
+    }
+    decryptedMediaCache.set(mediaMeta.mediaUrl, dataUri);
+    return dataUri;
   }
-  decryptedMediaCache.set(mediaMeta.mediaUrl, dataUri);
-  return dataUri;
 }

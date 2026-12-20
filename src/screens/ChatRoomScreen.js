@@ -18,13 +18,22 @@ import { launchImageLibrary } from 'react-native-image-picker';
 import Avatar from '../components/Avatar';
 import ChatBubble from '../components/ChatBubble';
 import {
-  fetchMessages,
   sendMessage,
   deleteMessageForEveryone,
   markConversationRead,
   uploadEncryptedChatMedia,
   decryptMessageRecord,
+  syncMessagesDeltaLocalFirst,
 } from '../services/chatService';
+import {
+  getLocalMessages,
+  upsertLocalMessages,
+  markLocalMessageSynced,
+  updateLocalMessageMediaPath,
+  updateLocalConversationPreview,
+  resetLocalUnreadCount,
+} from '../services/localDb';
+import { copyPickedPhotoToStorage } from '../services/mediaStorageService';
 import { getSupabase } from '../services/supabase';
 import { fetchProfileById } from '../services/authService';
 import { computeSafetyNumber } from '../services/cryptoService';
@@ -67,6 +76,12 @@ export default function ChatRoomScreen({
 
   const loadInitialMessages = useCallback(async () => {
     try {
+      const cached = await getLocalMessages(conversationId, 80, currentUser?.id);
+      if (cached.length > 0) {
+        setMessages(cached);
+        setLoading(false);
+      }
+
       let activePeerPub = peer?.public_key;
       if (peer?.id && !activePeerPub) {
         const freshPeer = await fetchProfileById(peer.id);
@@ -75,15 +90,23 @@ export default function ChatRoomScreen({
           activePeerPub = freshPeer.public_key;
         }
       }
-      const list = await fetchMessages(conversationId, 80);
-      setMessages(list.map(m => decryptItem(m, activePeerPub)));
+
+      const synced = await syncMessagesDeltaLocalFirst({
+        conversationId,
+        currentUserId: currentUser?.id,
+        myPrivateKey,
+        peerPublicKey: activePeerPub,
+        limit: 80,
+      });
+      setMessages(synced);
+      await resetLocalUnreadCount(conversationId, currentUser?.id);
       await markConversationRead(conversationId);
     } catch (err) {
       console.warn('Load messages failed:', err.message);
     } finally {
       setLoading(false);
     }
-  }, [conversationId, peer?.id, peer?.public_key, decryptItem]);
+  }, [conversationId, peer?.id, peer?.public_key, currentUser?.id, myPrivateKey]);
 
   useEffect(() => {
     cancelConversationNotification(conversationId);
@@ -114,6 +137,8 @@ export default function ChatRoomScreen({
               if (!incoming) return;
               const decrypted = decryptItem(incoming);
 
+              upsertLocalMessages([decrypted], currentUser?.id).catch(() => {});
+
               setMessages(prev => {
                 // Replace optimistic message or avoid duplicates
                 const exists = prev.some(m => m.id === decrypted.id);
@@ -124,6 +149,7 @@ export default function ChatRoomScreen({
               if (incoming.sender_id !== currentUser?.id) {
                 setPeerTyping(false);
                 if (soundEnabled) playMessagePing();
+                resetLocalUnreadCount(conversationId, currentUser?.id).catch(() => {});
                 markConversationRead(conversationId);
               }
             }
@@ -140,6 +166,7 @@ export default function ChatRoomScreen({
               const updated = payload.new;
               if (!updated) return;
               const decrypted = decryptItem(updated);
+              upsertLocalMessages([decrypted], currentUser?.id).catch(() => {});
               setMessages(prev =>
                 prev.map(m => (m.id === decrypted.id ? { ...m, ...decrypted } : m))
               );
@@ -212,8 +239,10 @@ export default function ChatRoomScreen({
 
     const replyId = replyTo?.id || null;
     const tempId = `temp-${Date.now()}`;
+    const nowIso = new Date().toISOString();
     const optimisticMsg = {
       id: tempId,
+      client_temp_id: tempId,
       conversation_id: conversationId,
       sender_id: currentUser.id,
       content,
@@ -221,16 +250,30 @@ export default function ChatRoomScreen({
       is_encrypted: true,
       message_type: 'text',
       reply_to_id: replyId,
-      status: 'sent',
+      status: 'pending',
       is_deleted: false,
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
       _pending: true,
+      synced: 0,
     };
 
     setText('');
     setReplyTo(null);
     emitTyping(false);
     setMessages(prev => [optimisticMsg, ...prev]);
+
+    // Store plaintext in local SQLite immediately for instant access & offline queue
+    upsertLocalMessages([optimisticMsg], currentUser.id).catch(() => {});
+    updateLocalConversationPreview(
+      {
+        conversationId,
+        peer,
+        text: content,
+        senderId: currentUser.id,
+        createdAt: nowIso,
+      },
+      currentUser.id
+    ).catch(() => {});
 
     try {
       const saved = await sendMessage({
@@ -244,13 +287,16 @@ export default function ChatRoomScreen({
         peerPublicKey: peer?.public_key,
       });
 
+      await markLocalMessageSynced(tempId, saved, currentUser.id);
       setMessages(prev => {
         const filtered = prev.filter(m => m.id !== tempId && m.id !== saved.id);
         return [saved, ...filtered];
       });
     } catch (err) {
-      setMessages(prev => prev.filter(m => m.id !== tempId));
-      Alert.alert('Send Failed', err.message || 'Could not send encrypted message.');
+      Alert.alert(
+        'Queued Offline',
+        err.message || 'Message saved locally and will sync when online.'
+      );
     }
   };
 
@@ -297,11 +343,35 @@ export default function ChatRoomScreen({
         peerPublicKey: peer.public_key,
       });
 
+      let localSavedPath = null;
+      try {
+        localSavedPath = await copyPickedPhotoToStorage({
+          sourceUri: asset.uri,
+          messageId: saved.id,
+          mimeType: asset.type || 'image/jpeg',
+        });
+      } catch {
+        localSavedPath = null;
+      }
+
+      const savedWithLocal = localSavedPath
+        ? {
+            ...saved,
+            local_media_path: localSavedPath,
+            _mediaMeta: { ...(saved._mediaMeta || {}), localPath: localSavedPath },
+          }
+        : saved;
+
+      await upsertLocalMessages([savedWithLocal], currentUser.id);
+      if (localSavedPath) {
+        await updateLocalMessageMediaPath(saved.id, localSavedPath, currentUser.id);
+      }
+
       setText('');
       setReplyTo(null);
       setMessages(prev => {
-        const filtered = prev.filter(m => m.id !== saved.id);
-        return [saved, ...filtered];
+        const filtered = prev.filter(m => m.id !== savedWithLocal.id);
+        return [savedWithLocal, ...filtered];
       });
     } catch (err) {
       Alert.alert('Photo Error', err.message || 'Unable to encrypt & upload photo.');
@@ -316,6 +386,7 @@ export default function ChatRoomScreen({
     setSelectedMsg(null);
     try {
       const updated = decryptItem(await deleteMessageForEveryone(target.id));
+      await upsertLocalMessages([updated], currentUser?.id);
       setMessages(prev => prev.map(m => (m.id === updated.id ? updated : m)));
     } catch (err) {
       Alert.alert('Delete Failed', err.message || 'Unable to delete message.');
@@ -409,6 +480,7 @@ export default function ChatRoomScreen({
           renderItem={({ item }) => (
             <ChatBubble
               message={item}
+              currentUserId={currentUser?.id}
               isMine={item.sender_id === currentUser?.id}
               replyPreview={getReplyPreviewForMessage(item)}
               onLongPress={msg => !msg._pending && setSelectedMsg(msg)}
