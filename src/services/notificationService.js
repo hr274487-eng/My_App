@@ -2,6 +2,7 @@ import { NativeModules, NativeEventEmitter, Platform, Vibration } from 'react-na
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getSupabase } from './supabase';
 import { decryptChatPayload, getLocalPrivateKey } from './cryptoService';
+import { markMessageDelivered } from './chatService';
 
 const { NativeAlertModule } = NativeModules;
 const ACTIVE_USER_ID_KEY = '@myapp_active_user_id';
@@ -187,4 +188,9 @@ export async function handleBackgroundFcmMessage(remoteMessage) {
   }
 
   triggerIncomingMessageAlert(senderName, previewText, conversationId);
+
+  // Immediately mark as delivered in Supabase so sender sees double ticks even when app is in background/killed
+  if (data.messageId) {
+    await markMessageDelivered(data.messageId);
+  }
 }

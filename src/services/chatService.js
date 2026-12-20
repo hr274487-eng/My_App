@@ -336,6 +336,16 @@ export async function markMessagesDelivered() {
   }
 }
 
+export async function markMessageDelivered(messageId) {
+  if (!messageId) return;
+  try {
+    const supabase = await getSupabase();
+    await supabase.rpc('mark_message_delivered', { msg_id: messageId });
+  } catch {
+    // Non-fatal
+  }
+}
+
 export async function uploadChatMedia({ uri, mimeType, fileName, userId }) {
   const supabase = await getSupabase();
   const ext = (fileName && fileName.split('.').pop()) || 'jpg';

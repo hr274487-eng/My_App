@@ -26,7 +26,7 @@ import {
   loadLocalE2EEKey,
 } from './src/services/authService';
 import { getSupabase } from './src/services/supabase';
-import { decryptMessageRecord } from './src/services/chatService';
+import { decryptMessageRecord, markMessageDelivered } from './src/services/chatService';
 import {
   setActiveNotificationUserId,
   registerFcmPushToken,
@@ -296,6 +296,8 @@ export default function App() {
                 activeConversationIdRef.current === incoming.conversation_id;
 
               if (isViewingThisChat) return;
+
+              markMessageDelivered(incoming.id);
 
               try {
                 const sender = await fetchProfileById(incoming.sender_id);

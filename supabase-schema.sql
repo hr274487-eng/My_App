@@ -263,6 +263,30 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.mark_message_delivered(msg_id UUID)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    current_uid UUID := auth.uid();
+BEGIN
+    IF current_uid IS NULL OR msg_id IS NULL THEN
+        RETURN;
+    END IF;
+
+    UPDATE public.messages m
+    SET status = 'delivered'
+    FROM public.conversation_participants cp
+    WHERE m.id = msg_id
+      AND cp.conversation_id = m.conversation_id
+      AND cp.user_id = current_uid
+      AND m.sender_id <> current_uid
+      AND m.status = 'sent';
+END;
+$$;
+
 -- 8. ROW LEVEL SECURITY (RLS)
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.conversations ENABLE ROW LEVEL SECURITY;
