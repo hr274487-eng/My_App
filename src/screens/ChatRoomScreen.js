@@ -76,10 +76,14 @@ export default function ChatRoomScreen({
 
   const loadInitialMessages = useCallback(async () => {
     try {
-      const cached = await getLocalMessages(conversationId, 80, currentUser?.id);
-      if (cached.length > 0) {
-        setMessages(cached);
-        setLoading(false);
+      try {
+        const cached = await getLocalMessages(conversationId, 80, currentUser?.id);
+        if (cached.length > 0) {
+          setMessages(cached);
+          setLoading(false);
+        }
+      } catch {
+        // Local cache unavailable; continue with remote sync
       }
 
       let activePeerPub = peer?.public_key;
@@ -99,7 +103,7 @@ export default function ChatRoomScreen({
         limit: 80,
       });
       setMessages(synced);
-      await resetLocalUnreadCount(conversationId, currentUser?.id);
+      resetLocalUnreadCount(conversationId, currentUser?.id).catch(() => {});
       await markConversationRead(conversationId);
     } catch (err) {
       console.warn('Load messages failed:', err.message);

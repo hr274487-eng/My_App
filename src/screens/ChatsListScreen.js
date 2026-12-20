@@ -29,22 +29,30 @@ export default function ChatsListScreen({
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [syncError, setSyncError] = useState('');
 
   const loadConversations = useCallback(
     async (isPull = false) => {
       if (!currentUser?.id) return;
       if (isPull) setRefreshing(true);
+      setSyncError('');
       try {
-        const cached = await getLocalConversations(currentUser.id);
-        if (cached.length > 0) {
-          setConversations(cached);
-          setLoading(false);
+        try {
+          const cached = await getLocalConversations(currentUser.id);
+          if (cached.length > 0) {
+            setConversations(cached);
+            setLoading(false);
+          }
+        } catch {
+          // Local cache unavailable; continue with remote sync
         }
+
         await markMessagesDelivered();
         const syncedList = await syncConversationsLocalFirst(currentUser.id, myPrivateKey);
         setConversations(syncedList);
       } catch (err) {
         console.warn('Failed to load conversations:', err.message);
+        setSyncError(err?.message || 'Unable to sync chats from Supabase.');
       } finally {
         setLoading(false);
         if (isPull) setRefreshing(false);
@@ -191,6 +199,14 @@ export default function ChatsListScreen({
           placeholderTextColor={theme.textMuted}
         />
       </View>
+
+      {syncError ? (
+        <View style={{ backgroundColor: theme.dangerLight, paddingHorizontal: 14, paddingVertical: 8 }}>
+          <Text style={{ color: theme.danger, fontSize: 12.5, fontWeight: '600' }}>
+            ⚠️ {syncError}
+          </Text>
+        </View>
+      ) : null}
 
       {loading ? (
         <View style={styles.center}>

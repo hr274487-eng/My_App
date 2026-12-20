@@ -116,30 +116,33 @@ export async function upsertLocalProfiles(profiles, userId) {
   await db.transaction(tx => {
     profiles.forEach(p => {
       if (!p?.id) return;
+      const phone = p.phone_number || '';
+      const name = p.display_name || p.phone_number || 'User';
+      const about = p.about || '';
+      const avatar = p.avatar_url || null;
+      const pubKey = p.public_key || null;
+      const online = p.is_online ? 1 : 0;
+      const lastSeen = p.last_seen || null;
+      const updated = p.updated_at || now;
+
       tx.executeSql(
-        `INSERT INTO local_profiles (
+        `INSERT OR IGNORE INTO local_profiles (
           id, phone_number, display_name, about, avatar_url, public_key, is_online, last_seen, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          phone_number = excluded.phone_number,
-          display_name = excluded.display_name,
-          about = excluded.about,
-          avatar_url = excluded.avatar_url,
-          public_key = COALESCE(excluded.public_key, local_profiles.public_key),
-          is_online = excluded.is_online,
-          last_seen = excluded.last_seen,
-          updated_at = excluded.updated_at;`,
-        [
-          p.id,
-          p.phone_number || '',
-          p.display_name || p.phone_number || 'User',
-          p.about || '',
-          p.avatar_url || null,
-          p.public_key || null,
-          p.is_online ? 1 : 0,
-          p.last_seen || null,
-          p.updated_at || now,
-        ]
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [p.id, phone, name, about, avatar, pubKey, online, lastSeen, updated]
+      );
+      tx.executeSql(
+        `UPDATE local_profiles
+         SET phone_number = ?,
+             display_name = ?,
+             about = ?,
+             avatar_url = ?,
+             public_key = COALESCE(?, public_key),
+             is_online = ?,
+             last_seen = ?,
+             updated_at = ?
+         WHERE id = ?;`,
+        [phone, name, about, avatar, pubKey, online, lastSeen, updated, p.id]
       );
     });
   });
@@ -159,31 +162,33 @@ export async function upsertLocalConversations(conversations, userId) {
       if (!c?.id) return;
       const preview =
         c._decryptedPreview !== undefined ? c._decryptedPreview : c.last_message_text || '';
+      const peerId = c.peer?.id || c.peer_id || null;
+      const isGroup = c.is_group ? 1 : 0;
+      const groupName = c.group_name || null;
+      const senderId = c.last_message_sender_id || null;
+      const lastAt = c.last_message_at || new Date().toISOString();
+      const unread = Number(c.unreadCount || 0);
+
       tx.executeSql(
-        `INSERT INTO local_conversations (
+        `INSERT OR IGNORE INTO local_conversations (
           id, peer_id, is_group, group_name, last_message_text, last_message_sender_id, last_message_at, unread_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          peer_id = COALESCE(excluded.peer_id, local_conversations.peer_id),
-          is_group = excluded.is_group,
-          group_name = excluded.group_name,
-          last_message_text = COALESCE(NULLIF(excluded.last_message_text, ''), local_conversations.last_message_text),
-          last_message_sender_id = COALESCE(excluded.last_message_sender_id, local_conversations.last_message_sender_id),
-          last_message_at = CASE
-            WHEN excluded.last_message_at > local_conversations.last_message_at THEN excluded.last_message_at
-            ELSE local_conversations.last_message_at
-          END,
-          unread_count = excluded.unread_count;`,
-        [
-          c.id,
-          c.peer?.id || c.peer_id || null,
-          c.is_group ? 1 : 0,
-          c.group_name || null,
-          preview || '',
-          c.last_message_sender_id || null,
-          c.last_message_at || new Date().toISOString(),
-          Number(c.unreadCount || 0),
-        ]
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [c.id, peerId, isGroup, groupName, preview || '', senderId, lastAt, unread]
+      );
+      tx.executeSql(
+        `UPDATE local_conversations
+         SET peer_id = COALESCE(?, peer_id),
+             is_group = ?,
+             group_name = ?,
+             last_message_text = COALESCE(NULLIF(?, ''), last_message_text),
+             last_message_sender_id = COALESCE(?, last_message_sender_id),
+             last_message_at = CASE
+               WHEN ? > last_message_at THEN ?
+               ELSE last_message_at
+             END,
+             unread_count = ?
+         WHERE id = ?;`,
+        [peerId, isGroup, groupName, preview || '', senderId, lastAt, lastAt, unread, c.id]
       );
     });
   });
@@ -255,30 +260,18 @@ export async function upsertLocalMessages(messages, userId) {
       const mediaMeta = m._mediaMeta || null;
       const mediaMetaJson = mediaMeta ? JSON.stringify(mediaMeta) : m.media_meta_json || null;
       const mediaUrl = mediaMeta?.mediaUrl || m.media_url || null;
+      const localPath = m.local_media_path || null;
+      const status = m.status || 'sent';
+      const isDeleted = m.is_deleted ? 1 : 0;
+      const createdAt = m.created_at || new Date().toISOString();
+      const synced = m._pending ? 0 : m.synced === 0 ? 0 : 1;
 
       tx.executeSql(
-        `INSERT INTO local_messages (
+        `INSERT OR IGNORE INTO local_messages (
           id, client_temp_id, conversation_id, sender_id, message_type,
           plain_text, reply_to_id, media_url, media_meta_json, local_media_path,
           status, is_deleted, created_at, synced
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          plain_text = CASE
-            WHEN excluded.is_deleted = 1 THEN 'This message was deleted'
-            WHEN excluded.plain_text <> '' AND excluded.plain_text NOT LIKE '🔒 %' THEN excluded.plain_text
-            ELSE local_messages.plain_text
-          END,
-          media_url = COALESCE(excluded.media_url, local_messages.media_url),
-          media_meta_json = COALESCE(excluded.media_meta_json, local_messages.media_meta_json),
-          local_media_path = COALESCE(excluded.local_media_path, local_messages.local_media_path),
-          status = CASE
-            WHEN local_messages.status = 'read' THEN 'read'
-            WHEN excluded.status = 'read' THEN 'read'
-            WHEN local_messages.status = 'delivered' AND excluded.status = 'sent' THEN 'delivered'
-            ELSE excluded.status
-          END,
-          is_deleted = excluded.is_deleted,
-          synced = excluded.synced;`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
         [
           m.id,
           m.client_temp_id || null,
@@ -289,11 +282,46 @@ export async function upsertLocalMessages(messages, userId) {
           m.reply_to_id || null,
           mediaUrl,
           mediaMetaJson,
-          m.local_media_path || null,
-          m.status || 'sent',
-          m.is_deleted ? 1 : 0,
-          m.created_at || new Date().toISOString(),
-          m._pending ? 0 : m.synced === 0 ? 0 : 1,
+          localPath,
+          status,
+          isDeleted,
+          createdAt,
+          synced,
+        ]
+      );
+      tx.executeSql(
+        `UPDATE local_messages
+         SET plain_text = CASE
+               WHEN ? = 1 THEN 'This message was deleted'
+               WHEN ? <> '' AND ? NOT LIKE '🔒 %' THEN ?
+               ELSE plain_text
+             END,
+             media_url = COALESCE(?, media_url),
+             media_meta_json = COALESCE(?, media_meta_json),
+             local_media_path = COALESCE(?, local_media_path),
+             status = CASE
+               WHEN status = 'read' THEN 'read'
+               WHEN ? = 'read' THEN 'read'
+               WHEN status = 'delivered' AND ? = 'sent' THEN 'delivered'
+               ELSE ?
+             END,
+             is_deleted = ?,
+             synced = ?
+         WHERE id = ?;`,
+        [
+          isDeleted,
+          plainText,
+          plainText,
+          plainText,
+          mediaUrl,
+          mediaMetaJson,
+          localPath,
+          status,
+          status,
+          status,
+          isDeleted,
+          synced,
+          m.id,
         ]
       );
     });
@@ -423,29 +451,30 @@ export async function updateLocalConversationPreview(
   if (peer?.id) {
     await upsertLocalProfiles([peer], userId);
   }
-  await db.executeSql(
-    `INSERT INTO local_conversations (
-      id, peer_id, is_group, last_message_text, last_message_sender_id, last_message_at, unread_count
-    ) VALUES (?, ?, 0, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      peer_id = COALESCE(excluded.peer_id, local_conversations.peer_id),
-      last_message_text = excluded.last_message_text,
-      last_message_sender_id = excluded.last_message_sender_id,
-      last_message_at = excluded.last_message_at,
-      unread_count = CASE
-        WHEN ? = 1 THEN local_conversations.unread_count + 1
-        ELSE local_conversations.unread_count
-      END;`,
-    [
-      conversationId,
-      peer?.id || null,
-      text || '',
-      senderId || null,
-      createdAt || new Date().toISOString(),
-      incrementUnread ? 1 : 0,
-      incrementUnread ? 1 : 0,
-    ]
-  );
+  const lastAt = createdAt || new Date().toISOString();
+  const inc = incrementUnread ? 1 : 0;
+
+  await db.transaction(tx => {
+    tx.executeSql(
+      `INSERT OR IGNORE INTO local_conversations (
+        id, peer_id, is_group, last_message_text, last_message_sender_id, last_message_at, unread_count
+      ) VALUES (?, ?, 0, ?, ?, ?, ?);`,
+      [conversationId, peer?.id || null, text || '', senderId || null, lastAt, inc]
+    );
+    tx.executeSql(
+      `UPDATE local_conversations
+       SET peer_id = COALESCE(?, peer_id),
+           last_message_text = COALESCE(NULLIF(?, ''), last_message_text),
+           last_message_sender_id = COALESCE(?, last_message_sender_id),
+           last_message_at = ?,
+           unread_count = CASE
+             WHEN ? = 1 THEN unread_count + 1
+             ELSE unread_count
+           END
+       WHERE id = ?;`,
+      [peer?.id || null, text || '', senderId || null, lastAt, inc, conversationId]
+    );
+  });
 }
 
 export async function resetLocalUnreadCount(conversationId, userId) {

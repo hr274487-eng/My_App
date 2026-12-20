@@ -167,8 +167,16 @@ export async function syncConversationsLocalFirst(currentUserId, myPrivateKey) {
       myUserId: currentUserId,
     }),
   }));
-  await upsertLocalConversations(decrypted, currentUserId);
-  return getLocalConversations(currentUserId);
+  try {
+    await upsertLocalConversations(decrypted, currentUserId);
+    const localRows = await getLocalConversations(currentUserId);
+    if (localRows.length >= decrypted.length) {
+      return localRows;
+    }
+  } catch (err) {
+    console.warn('Local conversation cache skipped:', err?.message || err);
+  }
+  return decrypted;
 }
 
 export async function syncMessagesDeltaLocalFirst({
@@ -178,19 +186,31 @@ export async function syncMessagesDeltaLocalFirst({
   peerPublicKey,
   limit = 80,
 }) {
-  const latestLocal = await getLatestLocalMessageTimestamp(conversationId, currentUserId);
-  const remoteRows = await fetchMessages(conversationId, limit, latestLocal);
-  if (remoteRows.length > 0) {
-    const decryptedRows = remoteRows.map(m =>
-      decryptMessageRecord(m, {
-        myPrivateKey,
-        peerPublicKey,
-        myUserId: currentUserId,
-      })
-    );
-    await upsertLocalMessages(decryptedRows, currentUserId);
+  let latestLocal = null;
+  try {
+    latestLocal = await getLatestLocalMessageTimestamp(conversationId, currentUserId);
+  } catch {
+    latestLocal = null;
   }
-  return getLocalMessages(conversationId, limit, currentUserId);
+
+  const remoteRows = await fetchMessages(conversationId, limit, latestLocal);
+  const decryptedRows = remoteRows.map(m =>
+    decryptMessageRecord(m, {
+      myPrivateKey,
+      peerPublicKey,
+      myUserId: currentUserId,
+    })
+  );
+
+  try {
+    if (decryptedRows.length > 0) {
+      await upsertLocalMessages(decryptedRows, currentUserId);
+    }
+    return await getLocalMessages(conversationId, limit, currentUserId);
+  } catch (err) {
+    console.warn('Local message cache skipped:', err?.message || err);
+    return decryptedRows;
+  }
 }
 
 export async function flushPendingLocalMessages({ currentUserId, myPrivateKey, myPublicKey }) {

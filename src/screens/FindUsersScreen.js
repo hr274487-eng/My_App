@@ -15,6 +15,7 @@ import {
   findExactUserByPhone,
   getOrCreateDirectChat,
 } from '../services/chatService';
+import { upsertLocalConversations } from '../services/localDb';
 import { COUNTRY_CODES, normalizePhoneNumber, formatLastSeen } from '../utils/phone';
 
 export default function FindUsersScreen({ navigation, currentUser, theme }) {
@@ -51,6 +52,19 @@ export default function FindUsersScreen({ navigation, currentUser, theme }) {
     try {
       setOpeningId(peer.id);
       const convId = await getOrCreateDirectChat(peer.id);
+      await upsertLocalConversations(
+        [
+          {
+            id: convId,
+            peer,
+            is_group: false,
+            last_message_text: '',
+            last_message_at: new Date().toISOString(),
+            unreadCount: 0,
+          },
+        ],
+        currentUser.id
+      ).catch(() => {});
       setOpeningId(null);
       navigation.navigate('ChatRoom', {
         conversationId: convId,

@@ -214,8 +214,8 @@ export default function App() {
           loadLocalE2EEKey(session.user.id),
         ]);
         if (userProfile) {
-          await initLocalDb(userProfile.id);
-          await setActiveNotificationUserId(userProfile.id);
+          await initLocalDb(userProfile.id).catch(() => {});
+          await setActiveNotificationUserId(userProfile.id).catch(() => {});
           setProfile(userProfile);
           setPrivateKey(localPriv || null);
           setOnlineStatus(true);
